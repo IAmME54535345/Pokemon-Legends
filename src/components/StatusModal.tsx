@@ -63,13 +63,16 @@ export function StatusModal({ hud, onResume, onRestart, onTitle }: StatusModalPr
         </div>
 
         {active && (
-          <div className="mt-3 text-xs text-slate-300 flex items-center justify-between px-1">
+          <div className="mt-3 text-xs text-slate-300 flex items-center justify-between gap-2 px-1">
             <span>
-              Lead Partner: <strong className="text-white">{active.nickname}</strong> (Lv.
+              Lead: <strong className="text-white">{active.nickname}</strong> (Lv.
               <span className="font-mono-num">{active.level}</span>)
             </span>
+            <span className="font-mono-num text-amber-300 font-semibold">
+              ₽ {hud.pokedollars.toLocaleString()} · Homes {hud.houses.filter((h) => h.owned).length}/3
+            </span>
             <span className="font-mono-num text-slate-400">
-              {hud.stats.elapsedSeconds}s elapsed
+              {hud.stats.elapsedSeconds}s
             </span>
           </div>
         )}

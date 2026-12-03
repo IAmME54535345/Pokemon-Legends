@@ -137,12 +137,21 @@ export function createPartyPokemon(
 export function awardPokemonXp(
   mon: PartyPokemon,
   gainedXp: number,
-): { updated: PartyPokemon; leveledUp: boolean } {
-  const sp = getSpeciesById(mon.speciesId);
+): {
+  updated: PartyPokemon;
+  leveledUp: boolean;
+  evolvedFrom?: string;
+  evolvedTo?: string;
+} {
+  let curSp = getSpeciesById(mon.speciesId);
+  let speciesId = mon.speciesId;
+  let nickname = mon.nickname;
   let level = mon.level;
   let xp = mon.xp + gainedXp;
   let xpToNext = mon.xpToNext;
   let leveledUp = false;
+  let evolvedFrom: string | undefined;
+  let evolvedTo: string | undefined;
   let maxHp = mon.maxHp;
   let hp = mon.hp;
   let atk = mon.atk;
@@ -153,17 +162,33 @@ export function awardPokemonXp(
     level += 1;
     xpToNext = level * 45;
     leveledUp = true;
+
+    while (curSp.evolvesTo && level >= curSp.evolvesTo.level) {
+      if (!evolvedFrom) {
+        evolvedFrom = curSp.name;
+      }
+      const nextSp = getSpeciesById(curSp.evolvesTo.speciesId);
+      if (nickname === curSp.name) {
+        nickname = nextSp.name;
+      }
+      curSp = nextSp;
+      speciesId = curSp.id;
+      evolvedTo = curSp.name;
+    }
+
     const prevMax = maxHp;
     const scale = 1 + (level - 1) * 0.12;
-    maxHp = Math.round(sp.baseHp * scale);
+    maxHp = Math.round(curSp.baseHp * scale);
     hp = Math.min(maxHp, hp + Math.max(8, maxHp - prevMax + 12));
-    atk = Math.round(sp.baseAtk * scale);
-    spd = Number((sp.baseSpd + level * 0.12).toFixed(1));
+    atk = Math.round(curSp.baseAtk * scale);
+    spd = Number((curSp.baseSpd + level * 0.12).toFixed(1));
   }
 
   return {
     updated: {
       ...mon,
+      speciesId,
+      nickname,
       level,
       xp,
       xpToNext,
@@ -173,6 +198,8 @@ export function awardPokemonXp(
       spd,
     },
     leveledUp,
+    evolvedFrom,
+    evolvedTo,
   };
 }
 

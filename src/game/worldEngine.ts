@@ -13,26 +13,42 @@ import {
   getZaRankFromPoints,
   nextWeatherInCycle,
 } from './combatMath';
-import { POKEMON_SPECIES, TYPE_COLORS, getSpeciesById } from './pokemonData';
+import {
+  computeCompanionLimbPose,
+  computeCompanionTargetOffset,
+  getCompanionGaitStyle,
+} from './companionMotion';
+import { POKEMON_SPECIES, STARTER_IDS, TYPE_COLORS, getSpeciesById } from './pokemonData';
 import {
   type DestructibleKind,
+  type PokemonAnimRig,
+  applyTextureAnisotropy,
   buildDestructibleMesh,
   buildGymArenaMesh,
+  buildGymInteriorMesh,
+  buildHouseInteriorMesh,
+  buildHouseMesh,
   buildPokeballMesh,
+  buildPokemonCenterInteriorMesh,
   buildPokemonCenterMesh,
   buildPokemonMesh,
   buildPrismShrineMesh,
   buildTrainerMesh,
   buildWildZoneRing,
   createFloatingBadgeSprite,
+  createOrganicTreeGeometry,
   drawBadgeCanvas,
+  getCobbleBumpTexture,
   getCobbleTexture,
+  getFacadeBumpTexture,
   getFacadeTexture,
   getRoofTileTexture,
   getStoneBumpTexture,
+  getWoodGrainTexture,
 } from './pokemonMeshes';
 import {
   LUMIOSE_GYMS,
+  LUMIOSE_HOUSES,
   LUMIOSE_POKE_CENTERS,
   type QuestEventType,
   applyQuestEvent,
@@ -47,6 +63,7 @@ import {
   WORLD_RADIUS,
   biomeAt,
   clampPlayableXZ,
+  computeNearestDestination,
   groundHeightAt,
 } from './terrain';
 import type {
@@ -54,8 +71,11 @@ import type {
   FloatingEvent,
   GamePhase,
   GymStatus,
+  HouseStatus,
   HudSnapshot,
+  LocationMode,
   NearbyPrompt,
+  NearestLandmarkInfo,
   PartyPokemon,
   PokemonSpecies,
   PokemonType,
@@ -78,6 +98,7 @@ interface WildEntity {
   root: THREE.Group;
   bodyGroup: THREE.Group;
   hitMeshes: THREE.Mesh[];
+  rig: PokemonAnimRig;
   telegraphRing: THREE.Mesh;
   badgeSprite: THREE.Sprite;
   badgeCanvas: HTMLCanvasElement;
@@ -85,6 +106,7 @@ interface WildEntity {
   pos: THREE.Vector3;
   vel: THREE.Vector3;
   yaw: number;
+  walkDist: number;
   state: 'roam' | 'windup' | 'lunge' | 'recover' | 'capturing' | 'ko';
   stateTimer: number;
   aiCooldown: number;
@@ -172,6 +194,7 @@ interface BuildingCollider {
 interface CenterInstance {
   id: string;
   name: string;
+  yaw: number;
   pos: THREE.Vector3;
   padPos: THREE.Vector3;
   healPadRing: THREE.Mesh;
@@ -179,8 +202,22 @@ interface CenterInstance {
 
 interface GymInstance {
   def: (typeof LUMIOSE_GYMS)[number];
+  yaw: number;
   pos: THREE.Vector3;
+  entryPos: THREE.Vector3;
   battleRing: THREE.Mesh;
+  badgeSprite: THREE.Sprite;
+  badgeCanvas: HTMLCanvasElement;
+  badgeTexture: THREE.CanvasTexture;
+}
+
+interface HouseInstance {
+  def: (typeof LUMIOSE_HOUSES)[number];
+  pos: THREE.Vector3;
+  porchPos: THREE.Vector3;
+  windowMat: THREE.MeshStandardMaterial;
+  signMat: THREE.MeshStandardMaterial;
+  porchPadMat: THREE.MeshStandardMaterial;
   badgeSprite: THREE.Sprite;
   badgeCanvas: HTMLCanvasElement;
   badgeTexture: THREE.CanvasTexture;
@@ -199,6 +236,7 @@ const _up = new THREE.Vector3(0, 1, 0);
 export class PrismWorldEngine {
   private container: HTMLElement;
   private onHudUpdate: (snapshot: HudSnapshot) => void;
+  private onOpenJournal?: () => void;
   private isSoftwareGl: boolean;
   private renderer: THREE.WebGLRenderer;
   private scene: THREE.Scene;
@@ -206,11 +244,18 @@ export class PrismWorldEngine {
   private sunLight: THREE.DirectionalLight;
   private hemiLight: THREE.HemisphereLight;
   private weatherSystem: DynamicWeatherSystem;
+  private overworldGroup = new THREE.Group();
+  private interiorGroup = new THREE.Group();
+  private interiorRoomRoot: THREE.Group | null = null;
+  private interiorHealPadRing: THREE.Mesh | null = null;
+  private interiorGymBattleRing: THREE.Mesh | null = null;
+  private interiorStarterShowcase: THREE.Group | null = null;
   private shrineGroup: THREE.Group;
   private wildZoneRings: THREE.Group[] = [];
   private buildingColliders: BuildingCollider[] = [];
   private pokeCenters: CenterInstance[] = [];
   private gymInstances: GymInstance[] = [];
+  private houseInstances: HouseInstance[] = [];
 
   private frameId = 0;
   private disposed = false;
@@ -220,7 +265,9 @@ export class PrismWorldEngine {
 
   // Game state
   private phase: GamePhase = 'title';
-  private starterId = 'pikachu';
+  private starterId = 'pichu';
+  private starterChosen = false;
+  private starterModalOpen = false;
   private weatherTimer = 42;
   private elapsedSeconds = 0;
   private hitstopTimer = 0;
@@ -270,6 +317,15 @@ export class PrismWorldEngine {
   private gymStages = new Map<string, number>(); // -1 = idle, 0..N = battling roster index
   private clearedGyms = new Set<string>();
   private activeGymId: string | null = null;
+  // Economy, Interiors, Houses & Prompts
+  private pokedollars = 1200;
+  private ownedHouseIds = new Set<string>();
+  private locationMode: LocationMode = 'overworld';
+  private activeInteriorId: string | null = null;
+  private activeInteriorName = 'Lumiose City';
+  private exteriorReturnPos = new THREE.Vector3(SPAWN_POS.x, groundHeightAt(SPAWN_POS.x, SPAWN_POS.z), SPAWN_POS.z);
+  private exteriorReturnYaw = 0;
+  private houseModalTarget: HouseStatus | null = null;
   private nearbyPrompt: NearbyPrompt | null = null;
   private nurseJoyCenterName: string | null = null;
   private vsBanner: VsBannerState | null = null;
@@ -293,6 +349,9 @@ export class PrismWorldEngine {
   private partnerRecalled = false;
   private partnerPos = new THREE.Vector3();
   private partnerYaw = Math.PI;
+  private partnerWalkDist = 0;
+  private partnerBank = 0;
+  private playerIdleTimer = 0;
   private partnerAttackAnim = 0;
   private partnerDashTimer = 0;
   private partnerDashOffset = new THREE.Vector3();
@@ -313,9 +372,14 @@ export class PrismWorldEngine {
   private lockedWild: WildEntity | null = null;
   private lockedProp: DestructibleEntity | null = null;
 
-  constructor(container: HTMLElement, onHudUpdate: (snapshot: HudSnapshot) => void) {
+  constructor(
+    container: HTMLElement,
+    onHudUpdate: (snapshot: HudSnapshot) => void,
+    onOpenJournal?: () => void,
+  ) {
     this.container = container;
     this.onHudUpdate = onHudUpdate;
+    this.onOpenJournal = onOpenJournal;
 
     this.isSoftwareGl = (() => {
       const probe = document.createElement('canvas').getContext('webgl2');
@@ -338,6 +402,7 @@ export class PrismWorldEngine {
     this.renderer.shadowMap.enabled = !this.isSoftwareGl;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight);
+    applyTextureAnisotropy(this.renderer.capabilities.getMaxAnisotropy());
     this.renderer.domElement.style.display = 'block';
     this.renderer.domElement.style.width = '100%';
     this.renderer.domElement.style.height = '100%';
@@ -379,9 +444,14 @@ export class PrismWorldEngine {
 
     this.weatherSystem = new DynamicWeatherSystem(this.scene);
 
-    // Build Lumiose City avenues, Pokemon Centers, Gyms, Parisian buildings, & Prism Tower
+    this.scene.add(this.overworldGroup);
+    this.scene.add(this.interiorGroup);
+    this.interiorGroup.visible = false;
+
+    // Build Lumiose City avenues, Pokemon Centers, Gyms, Buyable Houses, Parisian buildings, & Prism Tower
     this.buildPokemonCenters();
     this.buildGyms();
+    this.buildHouses();
     this.buildLandscape();
 
     this.shrineGroup = buildPrismShrineMesh();
@@ -390,7 +460,7 @@ export class PrismWorldEngine {
       groundHeightAt(LANDMARK_SHRINE.x, LANDMARK_SHRINE.z),
       LANDMARK_SHRINE.z,
     );
-    this.scene.add(this.shrineGroup);
+    this.overworldGroup.add(this.shrineGroup);
     this.buildingColliders.push({ x: LANDMARK_SHRINE.x, z: LANDMARK_SHRINE.z, radius: 9.8 });
 
     // Third-person Trainer Mesh
@@ -529,21 +599,23 @@ export class PrismWorldEngine {
       const y = groundHeightAt(cfg.x, cfg.z);
       built.root.position.set(cfg.x, y, cfg.z);
       built.root.rotation.y = cfg.yaw;
-      this.scene.add(built.root);
+      this.overworldGroup.add(built.root);
 
       const badge = createFloatingBadgeSprite({
         topLabel: 'POKÉMON CENTER',
-        mainLabel: 'Heal Party [B]',
+        mainLabel: cfg.name.replace(' Pokémon Center', ''),
         accentHex: '#34d399',
+        badgeText: '[B] Enter',
       });
       badge.sprite.position.set(0, 7.4, 0);
       badge.sprite.scale.set(4.1, 1.28, 1);
       built.root.add(badge.sprite);
 
-      const padOffset = new THREE.Vector3(0, 0, 6.3).applyAxisAngle(_up, cfg.yaw);
+      const padOffset = new THREE.Vector3(0, 0, 10.6).applyAxisAngle(_up, cfg.yaw);
       this.pokeCenters.push({
         id: cfg.id,
         name: cfg.name,
+        yaw: cfg.yaw,
         pos: new THREE.Vector3(cfg.x, y, cfg.z),
         padPos: new THREE.Vector3(cfg.x + padOffset.x, y, cfg.z + padOffset.z),
         healPadRing: built.healPadRing,
@@ -557,31 +629,96 @@ export class PrismWorldEngine {
       const built = buildGymArenaMesh(def.colorHex);
       const y = groundHeightAt(def.position.x, def.position.z);
       built.root.position.set(def.position.x, y, def.position.z);
-      // Face toward Prism Tower / Centrico Avenue
       const yawToCenter = Math.atan2(-def.position.x, -def.position.z);
       built.root.rotation.y = yawToCenter;
-      this.scene.add(built.root);
+      this.overworldGroup.add(built.root);
 
       const hexStr = `#${def.colorHex.toString(16).padStart(6, '0')}`;
       const badge = createFloatingBadgeSprite({
         topLabel: `GYM · ${def.specialty.toUpperCase()}`,
-        mainLabel: `Leader ${def.leaderName}`,
+        mainLabel: def.name,
         accentHex: hexStr,
-        badgeText: '[B] Duel',
+        badgeText: '[B] Enter',
       });
-      badge.sprite.position.set(0, 8.4, -4.2);
-      badge.sprite.scale.set(4.4, 1.35, 1);
+      badge.sprite.position.set(0, 14.5, 0);
+      badge.sprite.scale.set(5.4, 1.65, 1);
       built.root.add(badge.sprite);
 
+      const entryOffset = new THREE.Vector3(0, 0, 14.2).applyAxisAngle(_up, yawToCenter);
       this.gymInstances.push({
         def,
+        yaw: yawToCenter,
         pos: new THREE.Vector3(def.position.x, y, def.position.z),
+        entryPos: new THREE.Vector3(
+          def.position.x + entryOffset.x,
+          groundHeightAt(def.position.x + entryOffset.x, def.position.z + entryOffset.z),
+          def.position.z + entryOffset.z,
+        ),
         battleRing: built.battleRing,
         badgeSprite: badge.sprite,
         badgeCanvas: badge.canvas,
         badgeTexture: badge.texture,
       });
+      this.buildingColliders.push({ x: def.position.x, z: def.position.z, radius: 8.6 });
       this.gymStages.set(def.id, -1);
+    }
+  }
+
+  private buildHouses(): void {
+    for (const def of LUMIOSE_HOUSES) {
+      const built = buildHouseMesh(def.accentHex);
+      const y = groundHeightAt(def.position.x, def.position.z);
+      built.root.position.set(def.position.x, y, def.position.z);
+      built.root.rotation.y = def.position.yaw;
+      this.overworldGroup.add(built.root);
+
+      const badge = createFloatingBadgeSprite({
+        topLabel: `FOR SALE · ₽ ${def.price.toLocaleString()}`,
+        mainLabel: def.name,
+        accentHex: '#f59e0b',
+        badgeText: '[B] Buy',
+      });
+      badge.sprite.position.set(0, 9.6, 0);
+      badge.sprite.scale.set(4.5, 1.38, 1);
+      built.root.add(badge.sprite);
+
+      const porchOffset = new THREE.Vector3(0, 0, 10.8).applyAxisAngle(_up, def.position.yaw);
+      this.houseInstances.push({
+        def,
+        pos: new THREE.Vector3(def.position.x, y, def.position.z),
+        porchPos: new THREE.Vector3(
+          def.position.x + porchOffset.x,
+          groundHeightAt(def.position.x + porchOffset.x, def.position.z + porchOffset.z),
+          def.position.z + porchOffset.z,
+        ),
+        windowMat: built.windowMat,
+        signMat: built.signMat,
+        porchPadMat: built.porchPadMat,
+        badgeSprite: badge.sprite,
+        badgeCanvas: badge.canvas,
+        badgeTexture: badge.texture,
+      });
+      this.buildingColliders.push({ x: def.position.x, z: def.position.z, radius: 5.2 });
+    }
+  }
+
+  private refreshHouseSigns(): void {
+    for (const h of this.houseInstances) {
+      const owned = this.ownedHouseIds.has(h.def.id);
+      h.windowMat.emissive.setHex(owned ? 0xfef08a : 0x0f172a);
+      h.windowMat.emissiveIntensity = owned ? 0.85 : 0.2;
+      h.signMat.color.setHex(owned ? 0x10b981 : 0xf59e0b);
+      h.signMat.emissive.setHex(owned ? 0x059669 : 0xd97706);
+      h.porchPadMat.color.setHex(owned ? 0x34d399 : 0xf59e0b);
+      h.porchPadMat.emissive.setHex(owned ? 0x10b981 : 0xd97706);
+
+      drawBadgeCanvas(h.badgeCanvas, {
+        topLabel: owned ? 'YOUR LUMIOSE HOME' : `FOR SALE · ₽ ${h.def.price.toLocaleString()}`,
+        mainLabel: h.def.name,
+        accentHex: owned ? '#34d399' : '#f59e0b',
+        badgeText: owned ? '[B] Enter' : '[B] Buy',
+      });
+      h.badgeTexture.needsUpdate = true;
     }
   }
 
@@ -592,9 +729,9 @@ export class PrismWorldEngine {
       const hexStr = `#${g.def.colorHex.toString(16).padStart(6, '0')}`;
       drawBadgeCanvas(g.badgeCanvas, {
         topLabel: `GYM · ${g.def.specialty.toUpperCase()}`,
-        mainLabel: `Leader ${g.def.leaderName}`,
+        mainLabel: `${g.def.name} (${g.def.leaderName})`,
         accentHex: cleared ? '#34d399' : hexStr,
-        badgeText: cleared ? 'CLEARED' : battling ? 'IN BATTLE' : '[B] Duel',
+        badgeText: cleared ? 'CLEARED' : battling ? 'IN BATTLE' : '[B] Enter',
       });
       g.badgeTexture.needsUpdate = true;
     }
@@ -633,7 +770,8 @@ export class PrismWorldEngine {
         Math.abs(x) < 10 ||
         Math.abs(z + 12) < 9 ||
         Math.abs(ringDist - 54) < 5.5 ||
-        Math.abs(ringDist - 112) < 5.5;
+        Math.abs(ringDist - 118) < 6.0 ||
+        Math.abs(ringDist - 196) < 6.5;
 
       if (biome === 'wild_zone_verdant') {
         _color.copy(cVerdant);
@@ -663,26 +801,32 @@ export class PrismWorldEngine {
     const terrainMat = new THREE.MeshStandardMaterial({
       vertexColors: true,
       map: getCobbleTexture(),
-      roughness: 0.88,
+      roughness: 0.86,
       metalness: 0.05,
-      bumpMap: getStoneBumpTexture(),
-      bumpScale: 0.045,
+      bumpMap: getCobbleBumpTexture(),
+      bumpScale: 0.055,
     });
     const terrainMesh = new THREE.Mesh(geo, terrainMat);
     terrainMesh.receiveShadow = true;
-    this.scene.add(terrainMesh);
+    this.overworldGroup.add(terrainMesh);
 
     // Grand Centrico Plaza Stone Emblem Ring, Z-A Circular Mosaic Medallions & Avenue Sidewalk Curbs
     const curbMat = new THREE.MeshStandardMaterial({ color: 0xcbd5e1, roughness: 0.72, metalness: 0.1 });
     const innerRingCurb = new THREE.Mesh(new THREE.RingGeometry(24.5, 26.2, 48), curbMat);
     innerRingCurb.rotation.x = -Math.PI / 2;
     innerRingCurb.position.set(0, groundHeightAt(0, -12) + 0.05, -12);
-    const outerBoulevardLine = new THREE.Mesh(new THREE.RingGeometry(53.4, 54.6, 72), curbMat);
+    const midBoulevardLine = new THREE.Mesh(new THREE.RingGeometry(53.4, 54.6, 72), curbMat);
+    midBoulevardLine.rotation.x = -Math.PI / 2;
+    midBoulevardLine.position.set(0, 0.08, -8);
+    const outerBoulevardLine = new THREE.Mesh(new THREE.RingGeometry(117.2, 118.8, 96), curbMat);
     outerBoulevardLine.rotation.x = -Math.PI / 2;
     outerBoulevardLine.position.set(0, 0.08, -8);
-    this.scene.add(innerRingCurb, outerBoulevardLine);
+    const grandBoulevardLine = new THREE.Mesh(new THREE.RingGeometry(195.2, 196.8, 108), curbMat);
+    grandBoulevardLine.rotation.x = -Math.PI / 2;
+    grandBoulevardLine.position.set(0, 0.08, -8);
+    this.overworldGroup.add(innerRingCurb, midBoulevardLine, outerBoulevardLine, grandBoulevardLine);
 
-    // Circular Lumiose Stone Mosaic Inlays along South Avenue & Centrico Plaza (matching Reference 1)
+    // Circular Lumiose Stone Mosaic Inlays along South Avenue & Centrico Plaza
     const mosaicRimMat = new THREE.MeshStandardMaterial({ color: 0xb6ab96, roughness: 0.76 });
     const mosaicDarkMat = new THREE.MeshStandardMaterial({ color: 0x646e7d, roughness: 0.78 });
     for (const mz of [24, -12]) {
@@ -692,7 +836,7 @@ export class PrismWorldEngine {
       const mInner = new THREE.Mesh(new THREE.RingGeometry(2.6, 3.0, 24), mosaicRimMat);
       mInner.rotation.x = -Math.PI / 2;
       mInner.position.set(0, groundHeightAt(0, mz) + 0.045, mz);
-      this.scene.add(mOuter, mInner);
+      this.overworldGroup.add(mOuter, mInner);
       for (let s = 0; s < 4; s++) {
         const satAngle = (s * Math.PI) / 2 + Math.PI / 4;
         const sub = new THREE.Mesh(new THREE.RingGeometry(1.1, 1.45, 20), mosaicDarkMat);
@@ -702,12 +846,12 @@ export class PrismWorldEngine {
           groundHeightAt(0, mz) + 0.045,
           mz + Math.sin(satAngle) * 4.25,
         );
-        this.scene.add(sub);
+        this.overworldGroup.add(sub);
       }
     }
 
-    // Seine Canal Water Plane + Stone Quayside Rim + Twin Arched Canal Bridges (Wild Zone 3: -74, -56)
-    const waterGeo = new THREE.CircleGeometry(28, 36);
+    // Seine Canal Water Plane + Twin Arched Canal Bridges (Wild Zone 3: -120, -90)
+    const waterGeo = new THREE.CircleGeometry(34, 40);
     waterGeo.rotateX(-Math.PI / 2);
     const waterMat = new THREE.MeshStandardMaterial({
       color: 0x0ea5e9,
@@ -717,69 +861,119 @@ export class PrismWorldEngine {
       opacity: 0.82,
     });
     const water = new THREE.Mesh(waterGeo, waterMat);
-    water.position.set(-74, WATER_LEVEL, -56);
-    this.scene.add(water);
+    water.position.set(-120, WATER_LEVEL, -90);
+    this.overworldGroup.add(water);
 
-    const bridgeMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, roughness: 0.75 });
+    const bridgeMat = new THREE.MeshStandardMaterial({
+      color: 0x94a3b8,
+      roughness: 0.7,
+      bumpMap: getStoneBumpTexture(),
+      bumpScale: 0.04,
+    });
     for (let b = 0; b < 2; b++) {
       const bridge = new THREE.Group();
-      const deck = new THREE.Mesh(new THREE.BoxGeometry(5.2, 0.6, 22), bridgeMat);
-      deck.position.y = 0.2;
-      const railL = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.9, 22), curbMat);
-      railL.position.set(-2.45, 0.85, 0);
-      const railR = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.9, 22), curbMat);
-      railR.position.set(2.45, 0.85, 0);
+      const deck = new THREE.Mesh(new THREE.BoxGeometry(5.2, 0.52, 26), bridgeMat);
+      deck.position.y = 0.22;
+      const railL = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.35, 26), curbMat);
+      railL.position.set(-2.45, 0.96, 0);
+      const railR = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.35, 26), curbMat);
+      railR.position.set(2.45, 0.96, 0);
       bridge.add(deck, railL, railR);
-      bridge.position.set(-74, WATER_LEVEL + 0.85, -56);
+      for (let bz = -12; bz <= 12; bz += 4) {
+        for (const bx of [-2.45, 2.45]) {
+          const post = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.2, 1.05, 8), curbMat);
+          post.position.set(bx, 0.72, bz);
+          bridge.add(post);
+        }
+      }
+      bridge.position.set(-120, WATER_LEVEL + 0.85, -90);
       bridge.rotation.y = b === 0 ? 0.35 : Math.PI / 2 + 0.35;
-      this.scene.add(bridge);
+      this.overworldGroup.add(bridge);
     }
 
     // Holographic Wild Zone Barrier Rings
     for (const wz of LUMIOSE_WILD_ZONES) {
       const ring = buildWildZoneRing(wz.radius, wz.ringColor);
       ring.position.set(wz.center.x, groundHeightAt(wz.center.x, wz.center.z), wz.center.z);
-      this.scene.add(ring);
+      this.overworldGroup.add(ring);
       this.wildZoneRings.push(ring);
     }
 
-    // Lumiose Parisian Haussmann Townhouses across 3 Rings (Inner Plaza, Mid Ring Blvd, Outer District)
-    const bldgCapacity = 78;
+    // Lumiose Parisian Haussmann Townhouses with 3D Cornices, Balcony Ledges & Roof Dormers
+    const bldgCapacity = 115;
     const facadeGeo = new THREE.BoxGeometry(10.6, 13.5, 10.6);
     facadeGeo.translate(0, 6.75, 0);
     const facadeMat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
       map: getFacadeTexture(),
-      roughness: 0.76,
+      bumpMap: getFacadeBumpTexture(),
+      bumpScale: 0.045,
+      roughness: 0.74,
       metalness: 0.08,
     });
-    const roofsGeo = new THREE.CylinderGeometry(4.4, 7.6, 3.6, 4);
+    const roofsGeo = new THREE.CylinderGeometry(4.4, 7.8, 3.7, 4);
     roofsGeo.rotateY(Math.PI / 4);
-    roofsGeo.translate(0, 15.3, 0);
+    roofsGeo.translate(0, 15.35, 0);
     const roofsMat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
       map: getRoofTileTexture(),
-      roughness: 0.62,
-      metalness: 0.25,
+      roughness: 0.58,
+      metalness: 0.24,
     });
-    const chimneyGeo = new THREE.BoxGeometry(1.1, 2.2, 1.1);
-    chimneyGeo.translate(2.2, 17.2, 1.8);
-    const chimneyMat = new THREE.MeshStandardMaterial({ color: 0xc2b29b, roughness: 0.85 });
+
+    // Architectural 3D stone trim (ground plinth + mid cornices + overhanging eave + protruding shop awning)
+    const plinthTrim = new THREE.BoxGeometry(11.1, 0.8, 11.1);
+    plinthTrim.translate(0, 0.4, 0);
+    const midTrim1 = new THREE.BoxGeometry(11.0, 0.26, 11.0);
+    midTrim1.translate(0, 3.55, 0);
+    const midTrim2 = new THREE.BoxGeometry(11.0, 0.24, 11.0);
+    midTrim2.translate(0, 9.8, 0);
+    const eaveTrim = new THREE.BoxGeometry(11.4, 0.38, 11.4);
+    eaveTrim.translate(0, 13.45, 0);
+    const chimneyPiece = new THREE.BoxGeometry(1.1, 2.2, 1.1);
+    chimneyPiece.translate(2.2, 17.2, 1.8);
+    const trimGeo = mergeGeometries([plinthTrim, midTrim1, midTrim2, eaveTrim, chimneyPiece]) ?? eaveTrim;
+    const trimMat = new THREE.MeshStandardMaterial({
+      color: 0xd9cebb,
+      roughness: 0.76,
+      bumpMap: getStoneBumpTexture(),
+      bumpScale: 0.03,
+    });
+
+    // 3D Gable Dormer + Striped Awning Accent
+    const awningF = new THREE.BoxGeometry(9.6, 0.26, 1.15);
+    awningF.rotateX(0.22);
+    awningF.translate(0, 3.05, 5.65);
+    const dormerBody = new THREE.BoxGeometry(2.1, 1.5, 1.4);
+    dormerBody.translate(0, 14.8, 4.95);
+    const dormerRoof = new THREE.ConeGeometry(1.65, 0.95, 4);
+    dormerRoof.rotateY(Math.PI / 4);
+    dormerRoof.translate(0, 15.95, 4.95);
+    const accentGeo = mergeGeometries([awningF, dormerBody, dormerRoof]) ?? awningF;
+    const accentMat = new THREE.MeshStandardMaterial({ color: 0x0f766e, roughness: 0.52 });
 
     const facades = new THREE.InstancedMesh(facadeGeo, facadeMat, bldgCapacity);
     const roofs = new THREE.InstancedMesh(roofsGeo, roofsMat, bldgCapacity);
-    const chimneys = new THREE.InstancedMesh(chimneyGeo, chimneyMat, bldgCapacity);
+    const trims = new THREE.InstancedMesh(trimGeo, trimMat, bldgCapacity);
+    const accents = new THREE.InstancedMesh(accentGeo, accentMat, bldgCapacity);
     facades.castShadow = !this.isSoftwareGl;
     facades.receiveShadow = true;
     roofs.castShadow = !this.isSoftwareGl;
 
     const cWallTints = [new THREE.Color(0xffffff), new THREE.Color(0xf7efe0), new THREE.Color(0xeee5d5)];
-    const cRoofTint1 = new THREE.Color(0x3b4d66);
-    const cRoofTint2 = new THREE.Color(0x284359);
+    const cRoofTint1 = new THREE.Color(0xffffff);
+    const cRoofTint2 = new THREE.Color(0xdbeafe);
+    const cAwningPalette = [
+      new THREE.Color(0x0f766e),
+      new THREE.Color(0x991b1b),
+      new THREE.Color(0x1e3a8a),
+      new THREE.Color(0x854d0e),
+    ];
     const ringConfigs = [
-      { radius: 38, candidates: 36 },
-      { radius: 84, candidates: 52 },
-      { radius: 138, candidates: 64 },
+      { radius: 38, candidates: 34 },
+      { radius: 86, candidates: 48 },
+      { radius: 146, candidates: 60 },
+      { radius: 224, candidates: 64 },
     ];
     let bldgCount = 0;
 
@@ -790,10 +984,9 @@ export class PrismWorldEngine {
         const bx = Math.cos(ang) * baseRadius;
         const bz = Math.sin(ang) * baseRadius - 8;
 
-        // Keep avenues & Ring Blvd clear
         if (Math.abs(bx) < 16.5 || Math.abs(bz + 12) < 15.5) continue;
         const rDist = Math.hypot(bx, bz + 8);
-        if (Math.abs(rDist - 54) < 10.5 || Math.abs(rDist - 112) < 10.5) continue;
+        if (Math.abs(rDist - 54) < 10.5 || Math.abs(rDist - 118) < 10.5 || Math.abs(rDist - 196) < 11.5) continue;
         if (Math.hypot(bx, bz + 12) < 25) continue;
         if (Math.hypot(bx - SPAWN_POS.x, bz - SPAWN_POS.z) < 18) continue;
 
@@ -811,7 +1004,13 @@ export class PrismWorldEngine {
           }
         }
         for (const gym of LUMIOSE_GYMS) {
-          if (Math.hypot(bx - gym.position.x, bz - gym.position.z) < 19) {
+          if (Math.hypot(bx - gym.position.x, bz - gym.position.z) < 22) {
+            blocked = true;
+            break;
+          }
+        }
+        for (const h of LUMIOSE_HOUSES) {
+          if (Math.hypot(bx - h.position.x, bz - h.position.z) < 17) {
             blocked = true;
             break;
           }
@@ -835,7 +1034,9 @@ export class PrismWorldEngine {
         facades.setColorAt(bldgCount, cWallTints[bldgCount % cWallTints.length]);
         roofs.setMatrixAt(bldgCount, _dummy.matrix);
         roofs.setColorAt(bldgCount, bldgCount % 2 === 0 ? cRoofTint1 : cRoofTint2);
-        chimneys.setMatrixAt(bldgCount, _dummy.matrix);
+        trims.setMatrixAt(bldgCount, _dummy.matrix);
+        accents.setMatrixAt(bldgCount, _dummy.matrix);
+        accents.setColorAt(bldgCount, cAwningPalette[bldgCount % cAwningPalette.length]);
 
         this.buildingColliders.push({ x: bx, z: bz, radius: 7.0 });
         bldgCount++;
@@ -843,20 +1044,24 @@ export class PrismWorldEngine {
     }
     facades.count = bldgCount;
     roofs.count = bldgCount;
-    chimneys.count = bldgCount;
+    trims.count = bldgCount;
+    accents.count = bldgCount;
     facades.instanceMatrix.needsUpdate = true;
     roofs.instanceMatrix.needsUpdate = true;
-    chimneys.instanceMatrix.needsUpdate = true;
+    trims.instanceMatrix.needsUpdate = true;
+    accents.instanceMatrix.needsUpdate = true;
     if (facades.instanceColor) facades.instanceColor.needsUpdate = true;
     if (roofs.instanceColor) roofs.instanceColor.needsUpdate = true;
+    if (accents.instanceColor) accents.instanceColor.needsUpdate = true;
     facades.computeBoundingSphere();
     roofs.computeBoundingSphere();
-    chimneys.computeBoundingSphere();
-    this.scene.add(facades, roofs, chimneys);
+    trims.computeBoundingSphere();
+    accents.computeBoundingSphere();
+    this.overworldGroup.add(facades, roofs, trims, accents);
 
-    // Ornate Parisian Street Lamps along Grand Boulevards & Ring Road
+    // Sculpted Parisian Swan-Neck Wrought-Iron Streetlamps
     const lampSpots: Array<{ x: number; z: number }> = [];
-    for (let d = -120; d <= 110; d += 22) {
+    for (let d = -210; d <= 200; d += 26) {
       if (Math.abs(d + 12) > 18) {
         lampSpots.push({ x: -10.2, z: d }, { x: 10.2, z: d });
       }
@@ -864,15 +1069,36 @@ export class PrismWorldEngine {
         lampSpots.push({ x: d, z: -21.5 }, { x: d, z: -2.5 });
       }
     }
-    for (let i = 0; i < 16; i++) {
-      const a = (i / 16) * Math.PI * 2;
+    for (let i = 0; i < 20; i++) {
+      const a = (i / 20) * Math.PI * 2;
       lampSpots.push({ x: Math.cos(a) * 48, z: Math.sin(a) * 48 - 8 });
+      lampSpots.push({ x: Math.cos(a) * 112, z: Math.sin(a) * 112 - 8 });
     }
-    const lampPostGeo = new THREE.CylinderGeometry(0.11, 0.2, 4.4, 8);
-    lampPostGeo.translate(0, 2.2, 0);
-    const lampPostMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.45, metalness: 0.72 });
-    const lampBulbGeo = new THREE.SphereGeometry(0.32, 10, 8);
-    lampBulbGeo.translate(0, 4.65, 0);
+    const lampPts = [
+      new THREE.Vector2(0.01, 0),
+      new THREE.Vector2(0.32, 0),
+      new THREE.Vector2(0.28, 0.25),
+      new THREE.Vector2(0.18, 0.72),
+      new THREE.Vector2(0.22, 0.84),
+      new THREE.Vector2(0.12, 1.05),
+      new THREE.Vector2(0.085, 4.1),
+      new THREE.Vector2(0.14, 4.2),
+      new THREE.Vector2(0.08, 4.3),
+    ];
+    const lampBaseShaft = new THREE.LatheGeometry(lampPts, 12);
+    const swanCurve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(0, 4.2, 0),
+      new THREE.Vector3(0, 4.75, 0.16),
+      new THREE.Vector3(0, 4.88, 0.56),
+      new THREE.Vector3(0, 4.65, 0.74),
+    ]);
+    const swanArm = new THREE.TubeGeometry(swanCurve, 12, 0.055, 8, false);
+    const lanternCap = new THREE.ConeGeometry(0.3, 0.24, 6);
+    lanternCap.translate(0, 4.62, 0.74);
+    const lampPostGeo = mergeGeometries([lampBaseShaft, swanArm, lanternCap]) ?? lampBaseShaft;
+    const lampPostMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.38, metalness: 0.75 });
+    const lampBulbGeo = new THREE.CylinderGeometry(0.19, 0.13, 0.34, 6);
+    lampBulbGeo.translate(0, 4.35, 0.74);
     const lampBulbMat = new THREE.MeshStandardMaterial({
       color: 0xfef3c7,
       emissive: new THREE.Color(0xfbbf24),
@@ -894,8 +1120,9 @@ export class PrismWorldEngine {
       }
       if (!ok) continue;
       const ly = groundHeightAt(lp.x, lp.z);
+      const faceYaw = Math.abs(lp.x) < 15 ? (lp.x < 0 ? Math.PI / 2 : -Math.PI / 2) : Math.atan2(-lp.x, -lp.z - 8);
       _dummy.position.set(lp.x, ly, lp.z);
-      _dummy.rotation.set(0, 0, 0);
+      _dummy.rotation.set(0, faceYaw, 0);
       _dummy.scale.setScalar(1);
       _dummy.updateMatrix();
       lampPosts.setMatrixAt(lampCount, _dummy.matrix);
@@ -906,22 +1133,47 @@ export class PrismWorldEngine {
     lampBulbs.count = lampCount;
     lampPosts.instanceMatrix.needsUpdate = true;
     lampBulbs.instanceMatrix.needsUpdate = true;
-    this.scene.add(lampPosts, lampBulbs);
+    this.overworldGroup.add(lampPosts, lampBulbs);
 
-    // Blooming Boulevard Planters & Stone Benches
-    const planterCap = 48;
-    const planterBoxGeo = new THREE.BoxGeometry(2.2, 0.55, 1.0);
-    planterBoxGeo.translate(0, 0.275, 0);
-    const planterBoxMat = new THREE.MeshStandardMaterial({ color: 0xd6d3d1, roughness: 0.85 });
-    const flowerGeo = new THREE.DodecahedronGeometry(0.45, 0);
-    flowerGeo.translate(0, 0.75, 0);
-    const flowerMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.75 });
+    // Blooming Boulevard Planters with Molded Stone Curbs & Blossom Clusters
+    const planterCap = 56;
+    const pBase = new THREE.BoxGeometry(2.3, 0.45, 1.05);
+    pBase.translate(0, 0.225, 0);
+    const pRim = new THREE.BoxGeometry(2.46, 0.12, 1.2);
+    pRim.translate(0, 0.48, 0);
+    const planterBoxGeo = mergeGeometries([pBase, pRim]) ?? pBase;
+    const planterBoxMat = new THREE.MeshStandardMaterial({
+      color: 0xd6d3d1,
+      roughness: 0.78,
+      bumpMap: getStoneBumpTexture(),
+      bumpScale: 0.03,
+    });
+    const greeneryMounds: THREE.BufferGeometry[] = [];
+    for (let g = 0; g < 6; g++) {
+      const m = new THREE.SphereGeometry(0.28, 8, 6);
+      m.scale(1.15, 0.72, 1.05);
+      m.translate(-0.78 + g * 0.31, 0.56, (g % 2 === 0 ? 0.08 : -0.08));
+      greeneryMounds.push(m);
+    }
+    const planterGreeneryGeo = mergeGeometries(greeneryMounds) ?? greeneryMounds[0];
+    const planterGreeneryMat = new THREE.MeshStandardMaterial({ color: 0x15803d, roughness: 0.85 });
+
+    const blossomParts: THREE.BufferGeometry[] = [];
+    for (let b = 0; b < 9; b++) {
+      const fl = new THREE.SphereGeometry(0.115 + (b % 2) * 0.025, 8, 6);
+      fl.scale(1.15, 0.82, 1.15);
+      fl.translate(-0.8 + b * 0.2, 0.7 + (b % 3) * 0.04, ((b % 3) - 1) * 0.16);
+      blossomParts.push(fl);
+    }
+    const flowerGeo = mergeGeometries(blossomParts) ?? blossomParts[0];
+    const flowerMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.68 });
     const planterBoxes = new THREE.InstancedMesh(planterBoxGeo, planterBoxMat, planterCap);
+    const planterGreenery = new THREE.InstancedMesh(planterGreeneryGeo, planterGreeneryMat, planterCap);
     const planterFlowers = new THREE.InstancedMesh(flowerGeo, flowerMat, planterCap);
     const flowerPalette = [new THREE.Color(0xf43f5e), new THREE.Color(0xfacc15), new THREE.Color(0xec4899), new THREE.Color(0x38bdf8)];
     let planterCount = 0;
-    for (let i = 0; i < 64 && planterCount < planterCap; i++) {
-      const ang = (i / 64) * Math.PI * 2;
+    for (let i = 0; i < 72 && planterCount < planterCap; i++) {
+      const ang = (i / 72) * Math.PI * 2;
       const rad = i % 2 === 0 ? 27.5 : 49.5;
       const px = Math.cos(ang) * rad;
       const pz = Math.sin(ang) * rad - 10;
@@ -940,33 +1192,33 @@ export class PrismWorldEngine {
       _dummy.scale.setScalar(1);
       _dummy.updateMatrix();
       planterBoxes.setMatrixAt(planterCount, _dummy.matrix);
+      planterGreenery.setMatrixAt(planterCount, _dummy.matrix);
       planterFlowers.setMatrixAt(planterCount, _dummy.matrix);
       planterFlowers.setColorAt(planterCount, flowerPalette[planterCount % flowerPalette.length]);
       planterCount++;
     }
     planterBoxes.count = planterCount;
+    planterGreenery.count = planterCount;
     planterFlowers.count = planterCount;
     planterBoxes.instanceMatrix.needsUpdate = true;
+    planterGreenery.instanceMatrix.needsUpdate = true;
     planterFlowers.instanceMatrix.needsUpdate = true;
     if (planterFlowers.instanceColor) planterFlowers.instanceColor.needsUpdate = true;
-    this.scene.add(planterBoxes, planterFlowers);
+    this.overworldGroup.add(planterBoxes, planterGreenery, planterFlowers);
 
-    // Rich Multi-Tier Boulevard & Wild Zone Trees
-    const treeCount = 148;
-    const trunkGeo = new THREE.CylinderGeometry(0.24, 0.38, 3.1, 8);
-    trunkGeo.translate(0, 1.55, 0);
-    const trunkMat = new THREE.MeshStandardMaterial({ color: 0x6b4423, roughness: 0.92 });
+    // Lush Multi-Tier Boulevard & Wild Zone Organic Trees
+    const treeCount = 210;
+    const { trunkGeo, crownGeo } = createOrganicTreeGeometry();
+    const trunkMat = new THREE.MeshStandardMaterial({
+      color: 0x6b4423,
+      roughness: 0.9,
+      bumpMap: getStoneBumpTexture(),
+      bumpScale: 0.04,
+    });
     const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, treeCount);
     trunks.castShadow = !this.isSoftwareGl;
 
-    const c1 = new THREE.DodecahedronGeometry(1.75, 1);
-    c1.translate(0, 3.6, 0);
-    const c2 = new THREE.DodecahedronGeometry(1.32, 1);
-    c2.translate(0.65, 4.5, 0.3);
-    const c3 = new THREE.DodecahedronGeometry(1.22, 1);
-    c3.translate(-0.6, 4.75, -0.25);
-    const crownGeo = mergeGeometries([c1, c2, c3]) ?? c1;
-    const crownMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.82 });
+    const crownMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.8 });
     const crowns = new THREE.InstancedMesh(crownGeo, crownMat, treeCount);
     crowns.castShadow = !this.isSoftwareGl;
 
@@ -978,9 +1230,9 @@ export class PrismWorldEngine {
     ];
 
     let placed = 0;
-    for (let i = 0; i < 420 && placed < treeCount; i++) {
+    for (let i = 0; i < 640 && placed < treeCount; i++) {
       const ang = i * 2.39996;
-      const rad = 20 + ((i * 29.3) % (PLAYABLE_RADIUS - 16));
+      const rad = 20 + ((i * 31.3) % (PLAYABLE_RADIUS - 24));
       const tx = Math.cos(ang) * rad;
       const tz = Math.sin(ang) * rad;
 
@@ -1005,7 +1257,13 @@ export class PrismWorldEngine {
         }
       }
       for (const gym of LUMIOSE_GYMS) {
-        if (Math.hypot(tx - gym.position.x, tz - gym.position.z) < 13.5) {
+        if (Math.hypot(tx - gym.position.x, tz - gym.position.z) < 15.5) {
+          blocked = true;
+          break;
+        }
+      }
+      for (const h of LUMIOSE_HOUSES) {
+        if (Math.hypot(tx - h.position.x, tz - h.position.z) < 13.5) {
           blocked = true;
           break;
         }
@@ -1029,17 +1287,25 @@ export class PrismWorldEngine {
     if (crowns.instanceColor) crowns.instanceColor.needsUpdate = true;
     trunks.computeBoundingSphere();
     crowns.computeBoundingSphere();
-    this.scene.add(trunks, crowns);
+    this.overworldGroup.add(trunks, crowns);
 
-    // Wild Zone Grass & Meadow Wildflower Tufts
-    const tuftCap = 220;
-    const tuftGeo = new THREE.ConeGeometry(0.45, 0.85, 5);
-    tuftGeo.translate(0, 0.42, 0);
-    const tuftMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.9 });
+    // Wild Zone Grass Blades & Meadow Wildflower Clusters
+    const tuftCap = 560;
+    const b1 = new THREE.ConeGeometry(0.14, 0.78, 4);
+    b1.rotateZ(0.24);
+    b1.translate(-0.14, 0.36, 0);
+    const b2 = new THREE.ConeGeometry(0.14, 0.88, 4);
+    b2.rotateZ(-0.22);
+    b2.translate(0.14, 0.4, 0.08);
+    const b3 = new THREE.ConeGeometry(0.15, 0.72, 4);
+    b3.rotateX(0.22);
+    b3.translate(0, 0.34, -0.14);
+    const tuftGeo = mergeGeometries([b1, b2, b3]) ?? b1;
+    const tuftMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.88 });
     const tufts = new THREE.InstancedMesh(tuftGeo, tuftMat, tuftCap);
     const tuftPalette = [new THREE.Color(0x4ade80), new THREE.Color(0x84cc16), new THREE.Color(0xfacc15), new THREE.Color(0xf472b6)];
     let tuftCount = 0;
-    for (let i = 0; i < 420 && tuftCount < tuftCap; i++) {
+    for (let i = 0; i < 950 && tuftCount < tuftCap; i++) {
       const ang = i * 2.39996 + 0.5;
       const rad = 26 + ((i * 31.7) % (PLAYABLE_RADIUS - 28));
       const gx = Math.cos(ang) * rad;
@@ -1050,23 +1316,33 @@ export class PrismWorldEngine {
       if (gy < WATER_LEVEL + 0.4) continue;
       _dummy.position.set(gx, gy - 0.05, gz);
       _dummy.rotation.set(0, ang, 0);
-      _dummy.scale.setScalar(0.75 + (i % 5) * 0.14);
+      _dummy.scale.setScalar(0.8 + (i % 5) * 0.14);
       _dummy.updateMatrix();
       tufts.setMatrixAt(tuftCount, _dummy.matrix);
-      tufts.setColorAt(tuftCount, i % 7 === 0 ? tuftPalette[2 + (i % 2)] : tuftPalette[i % 2]);
+      tufts.setColorAt(tuftCount, i % 6 === 0 ? tuftPalette[2 + (i % 2)] : tuftPalette[i % 2]);
       tuftCount++;
     }
     tufts.count = tuftCount;
     tufts.instanceMatrix.needsUpdate = true;
     if (tufts.instanceColor) tufts.instanceColor.needsUpdate = true;
-    this.scene.add(tufts);
+    this.overworldGroup.add(tufts);
 
-    // Clipped Lumiose Boxwood Hedges, Park Benches, Cafe Tables & Cyan Z-A Royale Holo-Kiosks
+    // Sculpted Organic Boulevard Hedges in Limestone Planter Curbs + Slatted Park Benches
     const hedgeCap = 44;
-    const hedgeGeo = new THREE.BoxGeometry(5.2, 1.15, 1.15);
-    hedgeGeo.translate(0, 0.58, 0);
-    const hedgeMat = new THREE.MeshStandardMaterial({ color: 0x2d5a34, roughness: 0.88 });
-    const hedges = new THREE.InstancedMesh(hedgeGeo, hedgeMat, hedgeCap);
+    const hCurb = new THREE.BoxGeometry(5.3, 0.38, 1.32);
+    hCurb.translate(0, 0.19, 0);
+    const hedgeCurbGeo = hCurb;
+    const hedgePuffs: THREE.BufferGeometry[] = [];
+    for (let hp = -1.8; hp <= 1.81; hp += 0.9) {
+      const puff = new THREE.SphereGeometry(0.68, 10, 8);
+      puff.scale(1.05, 0.95, 0.88);
+      puff.translate(hp, 0.72 + (Math.abs(hp) < 0.5 ? 0.06 : 0), 0);
+      hedgePuffs.push(puff);
+    }
+    const hedgeFoliageGeo = mergeGeometries(hedgePuffs) ?? hedgePuffs[0];
+    const hedgeMat = new THREE.MeshStandardMaterial({ color: 0x2d6a3e, roughness: 0.86 });
+    const hedgeCurbs = new THREE.InstancedMesh(hedgeCurbGeo, planterBoxMat, hedgeCap);
+    const hedges = new THREE.InstancedMesh(hedgeFoliageGeo, hedgeMat, hedgeCap);
     let hedgeCount = 0;
     for (let d = -84; d <= 52 && hedgeCount < hedgeCap; d += 18) {
       if (Math.abs(d + 12) < 16) continue;
@@ -1078,48 +1354,68 @@ export class PrismWorldEngine {
         _dummy.rotation.set(0, Math.PI / 2, 0);
         _dummy.scale.setScalar(1);
         _dummy.updateMatrix();
-        hedges.setMatrixAt(hedgeCount++, _dummy.matrix);
+        hedgeCurbs.setMatrixAt(hedgeCount, _dummy.matrix);
+        hedges.setMatrixAt(hedgeCount, _dummy.matrix);
+        hedgeCount++;
       }
     }
+    hedgeCurbs.count = hedgeCount;
     hedges.count = hedgeCount;
+    hedgeCurbs.instanceMatrix.needsUpdate = true;
     hedges.instanceMatrix.needsUpdate = true;
-    this.scene.add(hedges);
+    this.overworldGroup.add(hedgeCurbs, hedges);
 
-    const benchWoodMat = new THREE.MeshStandardMaterial({ color: 0x5c3a21, roughness: 0.82 });
-    const ironMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.45, metalness: 0.65 });
-    const benchSeats = new THREE.InstancedMesh(new THREE.BoxGeometry(2.2, 0.14, 0.65), benchWoodMat, 24);
-    const benchBacks = new THREE.InstancedMesh(new THREE.BoxGeometry(2.2, 0.55, 0.12), ironMat, 24);
+    const benchWoodMat = new THREE.MeshStandardMaterial({ color: 0xffffff, map: getWoodGrainTexture(), roughness: 0.76 });
+    const ironMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.4, metalness: 0.72 });
+    const slatS1 = new THREE.BoxGeometry(2.2, 0.07, 0.24);
+    slatS1.translate(0, 0.46, 0.16);
+    const slatS2 = new THREE.BoxGeometry(2.2, 0.07, 0.24);
+    slatS2.translate(0, 0.46, -0.12);
+    const slatB1 = new THREE.BoxGeometry(2.2, 0.16, 0.07);
+    slatB1.rotateX(-0.16);
+    slatB1.translate(0, 0.74, -0.25);
+    const slatB2 = new THREE.BoxGeometry(2.2, 0.16, 0.07);
+    slatB2.rotateX(-0.16);
+    slatB2.translate(0, 0.94, -0.29);
+    const benchWoodGeo = mergeGeometries([slatS1, slatS2, slatB1, slatB2]) ?? slatS1;
+
+    const armL = new THREE.BoxGeometry(0.08, 0.56, 0.62);
+    armL.translate(-1.04, 0.34, 0);
+    const armR = new THREE.BoxGeometry(0.08, 0.56, 0.62);
+    armR.translate(1.04, 0.34, 0);
+    const benchIronGeo = mergeGeometries([armL, armR]) ?? armL;
+    const benchWoods = new THREE.InstancedMesh(benchWoodGeo, benchWoodMat, 24);
+    const benchIrons = new THREE.InstancedMesh(benchIronGeo, ironMat, 24);
     let benchCount = 0;
     for (let d = -56; d <= 36 && benchCount < 24; d += 22) {
       if (Math.abs(d + 12) < 15) continue;
       for (const bx of [-10.4, 10.4]) {
         if (benchCount >= 24) break;
         const by = groundHeightAt(bx, d);
-        _dummy.position.set(bx, by + 0.48, d);
+        _dummy.position.set(bx, by, d);
         _dummy.rotation.set(0, bx < 0 ? Math.PI / 2 : -Math.PI / 2, 0);
         _dummy.scale.setScalar(1);
         _dummy.updateMatrix();
-        benchSeats.setMatrixAt(benchCount, _dummy.matrix);
-        _dummy.position.set(bx + (bx < 0 ? -0.25 : 0.25), by + 0.82, d);
-        _dummy.updateMatrix();
-        benchBacks.setMatrixAt(benchCount, _dummy.matrix);
+        benchWoods.setMatrixAt(benchCount, _dummy.matrix);
+        benchIrons.setMatrixAt(benchCount, _dummy.matrix);
         benchCount++;
       }
     }
-    benchSeats.count = benchCount;
-    benchBacks.count = benchCount;
-    benchSeats.instanceMatrix.needsUpdate = true;
-    benchBacks.instanceMatrix.needsUpdate = true;
-    this.scene.add(benchSeats, benchBacks);
+    benchWoods.count = benchCount;
+    benchIrons.count = benchCount;
+    benchWoods.instanceMatrix.needsUpdate = true;
+    benchIrons.instanceMatrix.needsUpdate = true;
+    this.overworldGroup.add(benchWoods, benchIrons);
 
-    // Glowing Cyan Z-A Royale Holo-Kiosks along avenues & parks (Reference 2)
+    // Glowing Cyan Z-A Royale Holo-Kiosks along avenues & parks
     const kioskSpots = [
       { x: -11.5, z: 30 },
       { x: 11.5, z: -26 },
-      { x: -46, z: 22 },
-      { x: 52, z: -28 },
+      { x: -64, z: 24 },
+      { x: 64, z: -28 },
+      { x: 14, z: -88 },
     ];
-    const kioskBodyMat = new THREE.MeshStandardMaterial({ color: 0x134e4a, roughness: 0.4, metalness: 0.6 });
+    const kioskBodyMat = new THREE.MeshStandardMaterial({ color: 0x134e4a, roughness: 0.38, metalness: 0.62 });
     const kioskScreenMat = new THREE.MeshStandardMaterial({
       color: 0x67e8f9,
       emissive: new THREE.Color(0x06b6d4),
@@ -1129,66 +1425,83 @@ export class PrismWorldEngine {
     for (const ks of kioskSpots) {
       const ky = groundHeightAt(ks.x, ks.z);
       const kiosk = new THREE.Group();
-      const pillar = new THREE.Mesh(new THREE.BoxGeometry(1.1, 3.3, 1.1), kioskBodyMat);
+      const pillar = new THREE.Mesh(new THREE.CylinderGeometry(0.58, 0.72, 3.3, 10), kioskBodyMat);
       pillar.position.y = 1.65;
-      const screen = new THREE.Mesh(new THREE.BoxGeometry(1.18, 1.9, 0.9), kioskScreenMat);
+      const screen = new THREE.Mesh(new THREE.CylinderGeometry(0.64, 0.64, 1.9, 10), kioskScreenMat);
       screen.position.y = 1.95;
-      const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.75, 0.9, 0.35, 8), kioskBodyMat);
+      const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.86, 0.38, 10), kioskBodyMat);
       cap.position.y = 3.45;
       kiosk.add(pillar, screen, cap);
       kiosk.position.set(ks.x, ky, ks.z);
-      this.scene.add(kiosk);
+      this.overworldGroup.add(kiosk);
     }
 
-    // Quarry Basalt Spires & Distant Perimeter Skyline Towers + Crags
-    const rockGeo = new THREE.DodecahedronGeometry(5.2, 0);
+    // Quarry Basalt Crags & Distant Perimeter Skyline Towers with Mansard Crowns
+    const rockGeo = new THREE.IcosahedronGeometry(5.2, 1);
+    const rPos = rockGeo.attributes.position;
+    for (let v = 0; v < rPos.count; v++) {
+      const vx = rPos.getX(v);
+      const vy = rPos.getY(v);
+      const vz = rPos.getZ(v);
+      const jitter = 0.85 + Math.abs(Math.sin(vx * 0.7 + vy * 1.1 + vz * 0.5)) * 0.3;
+      rPos.setXYZ(v, vx * jitter, vy * jitter, vz * jitter);
+    }
+    rockGeo.computeVertexNormals();
     const rockMat = new THREE.MeshStandardMaterial({
       color: 0x525d6b,
-      roughness: 0.94,
+      roughness: 0.92,
       metalness: 0.04,
+      bumpMap: getStoneBumpTexture(),
+      bumpScale: 0.08,
     });
-    const cliffCount = 72;
+    const cliffCount = 84;
     const cliffs = new THREE.InstancedMesh(rockGeo, rockMat, cliffCount);
     for (let i = 0; i < cliffCount; i++) {
       const ang = (i / cliffCount) * Math.PI * 2;
-      const rad = PLAYABLE_RADIUS + 12 + (i % 3) * 8;
+      const rad = PLAYABLE_RADIUS + 14 + (i % 3) * 8;
       const rx = Math.cos(ang) * rad;
       const rz = Math.sin(ang) * rad;
       const ry = groundHeightAt(rx, rz);
       _dummy.position.set(rx, ry - 1.8, rz);
       _dummy.rotation.set(i * 0.35, ang, i * 0.18);
-      _dummy.scale.set(2.4 + (i % 3) * 0.65, 2.5 + (i % 2) * 0.9, 2.4);
+      _dummy.scale.set(2.8 + (i % 3) * 0.65, 2.8 + (i % 2) * 0.9, 2.8);
       _dummy.updateMatrix();
       cliffs.setMatrixAt(i, _dummy.matrix);
     }
     cliffs.instanceMatrix.needsUpdate = true;
     cliffs.computeBoundingSphere();
-    this.scene.add(cliffs);
+    this.overworldGroup.add(cliffs);
 
-    const skylineCount = 38;
-    const skylineGeo = new THREE.BoxGeometry(16, 42, 16);
-    skylineGeo.translate(0, 21, 0);
+    const skylineCount = 52;
+    const skylineGeo = new THREE.BoxGeometry(26, 26, 18);
+    skylineGeo.translate(0, 13, 0);
     const skylineMat = new THREE.MeshStandardMaterial({
-      color: 0x94a8be,
+      color: 0xb8c5d6,
       map: getFacadeTexture(),
-      roughness: 0.85,
-      metalness: 0.15,
+      roughness: 0.88,
+      metalness: 0.1,
     });
+    const skylineRoofGeo = new THREE.CylinderGeometry(9.6, 17.5, 6.2, 4);
+    skylineRoofGeo.rotateY(Math.PI / 4);
+    skylineRoofGeo.translate(0, 29.1, 0);
     const skyline = new THREE.InstancedMesh(skylineGeo, skylineMat, skylineCount);
+    const skylineRoofs = new THREE.InstancedMesh(skylineRoofGeo, roofsMat, skylineCount);
     for (let i = 0; i < skylineCount; i++) {
-      const ang = (i / skylineCount) * Math.PI * 2;
-      const rad = WORLD_RADIUS - 14 + (i % 3) * 10;
+      const ang = (i / skylineCount) * Math.PI * 2 + ((i % 3) - 1) * 0.025;
+      const rad = WORLD_RADIUS - 14 + ((i * 19) % 24);
       const sx = Math.cos(ang) * rad;
       const sz = Math.sin(ang) * rad;
       const sy = groundHeightAt(sx, sz);
       _dummy.position.set(sx, sy - 4, sz);
-      _dummy.rotation.set(0, ang, 0);
-      _dummy.scale.set(0.85 + (i % 3) * 0.25, 0.7 + ((i * 7) % 10) * 0.12, 0.85);
+      _dummy.rotation.set(0, ang + Math.PI / 2, 0);
+      _dummy.scale.set(0.85 + (i % 4) * 0.22, 0.58 + ((i * 7) % 11) * 0.11, 0.85 + (i % 2) * 0.25);
       _dummy.updateMatrix();
       skyline.setMatrixAt(i, _dummy.matrix);
+      skylineRoofs.setMatrixAt(i, _dummy.matrix);
     }
     skyline.instanceMatrix.needsUpdate = true;
-    this.scene.add(skyline);
+    skylineRoofs.instanceMatrix.needsUpdate = true;
+    this.overworldGroup.add(skyline, skylineRoofs);
   }
 
   private populateDestructibles(): void {
@@ -1200,39 +1513,42 @@ export class PrismWorldEngine {
       { x: 9.0, z: -2, kind: 'crystal_boulder' },
       { x: -13, z: -12, kind: 'timber_crate' },
       { x: 14, z: -14, kind: 'crystal_boulder' },
-      // Wild Zone 1: Jaune Park
-      { x: -52, z: 26, kind: 'crystal_boulder' },
-      { x: -72, z: 40, kind: 'timber_crate' },
-      { x: -64, z: 20, kind: 'elemental_pod' },
-      { x: -78, z: 28, kind: 'crystal_boulder' },
-      // Wild Zone 2: Rouge Quarry
-      { x: 64, z: -38, kind: 'crystal_boulder' },
-      { x: 84, z: -48, kind: 'elemental_pod' },
-      { x: 74, z: -60, kind: 'crystal_boulder' },
-      { x: 90, z: -34, kind: 'timber_crate' },
-      // Wild Zone 3: Seine Canal
-      { x: -58, z: -44, kind: 'crystal_boulder' },
-      { x: -82, z: -64, kind: 'timber_crate' },
-      { x: -66, z: -70, kind: 'elemental_pod' },
-      { x: -90, z: -46, kind: 'crystal_boulder' },
-      // Wild Zone 4: Bleu Alley
-      { x: 56, z: 50, kind: 'crystal_boulder' },
-      { x: 76, z: 66, kind: 'elemental_pod' },
-      { x: 64, z: 72, kind: 'timber_crate' },
-      { x: 84, z: 50, kind: 'crystal_boulder' },
-      // Wild Zone 5: Lumiose Meadow
-      { x: 78, z: 12, kind: 'timber_crate' },
-      { x: 96, z: -2, kind: 'crystal_boulder' },
-      { x: 102, z: 16, kind: 'elemental_pod' },
-      // Wild Zone 6: Cobalt Peak
-      { x: -8, z: -98, kind: 'crystal_boulder' },
-      { x: -24, z: -116, kind: 'elemental_pod' },
-      { x: 6, z: -122, kind: 'crystal_boulder' },
-      { x: -16, z: -130, kind: 'timber_crate' },
-      // Outer Ring Boulevard caches
       { x: 0, z: -56, kind: 'timber_crate' },
       { x: -46, z: -4, kind: 'elemental_pod' },
-      { x: 46, z: 28, kind: 'crystal_boulder' },
+      { x: 46, z: 32, kind: 'crystal_boulder' },
+      // Wild Zone 1: Jaune Park (-102, 54)
+      { x: -82, z: 42, kind: 'crystal_boulder' },
+      { x: -116, z: 62, kind: 'timber_crate' },
+      { x: -94, z: 34, kind: 'elemental_pod' },
+      { x: -118, z: 44, kind: 'crystal_boulder' },
+      // Wild Zone 2: Rouge Quarry (124, -76)
+      { x: 102, z: -64, kind: 'crystal_boulder' },
+      { x: 132, z: -78, kind: 'elemental_pod' },
+      { x: 118, z: -96, kind: 'crystal_boulder' },
+      { x: 142, z: -60, kind: 'timber_crate' },
+      // Wild Zone 3: Seine Canal (-120, -90)
+      { x: -96, z: -74, kind: 'crystal_boulder' },
+      { x: -136, z: -102, kind: 'timber_crate' },
+      { x: -110, z: -112, kind: 'elemental_pod' },
+      { x: -140, z: -78, kind: 'crystal_boulder' },
+      // Wild Zone 4: Bleu Alley (112, 96)
+      { x: 94, z: 82, kind: 'crystal_boulder' },
+      { x: 122, z: 106, kind: 'elemental_pod' },
+      { x: 106, z: 118, kind: 'timber_crate' },
+      { x: 134, z: 86, kind: 'crystal_boulder' },
+      // Wild Zone 5: Lumiose Meadow (158, 8)
+      { x: 138, z: 16, kind: 'timber_crate' },
+      { x: 166, z: -8, kind: 'crystal_boulder' },
+      { x: 174, z: 20, kind: 'elemental_pod' },
+      // Wild Zone 6: Cobalt Peak (-16, -186)
+      { x: -8, z: -162, kind: 'crystal_boulder' },
+      { x: -32, z: -186, kind: 'elemental_pod' },
+      { x: 4, z: -198, kind: 'crystal_boulder' },
+      { x: -24, z: -210, kind: 'timber_crate' },
+      // Outer Ring Boulevards
+      { x: 0, z: 118, kind: 'crystal_boulder' },
+      { x: -118, z: 0, kind: 'timber_crate' },
+      { x: 118, z: -14, kind: 'elemental_pod' },
     ];
 
     spots.forEach((spot, idx) => {
@@ -1240,7 +1556,7 @@ export class PrismWorldEngine {
       const y = groundHeightAt(spot.x, spot.z);
       built.root.position.set(spot.x, y, spot.z);
       built.root.rotation.y = idx * 0.9;
-      this.scene.add(built.root);
+      this.overworldGroup.add(built.root);
 
       const label =
         spot.kind === 'crystal_boulder'
@@ -1268,47 +1584,50 @@ export class PrismWorldEngine {
 
   private populateInitialWilds(): void {
     const curatedSpawns: Array<{ id: string; x: number; z: number; level: number; alpha?: boolean }> = [
-      // Centrico Plaza starter catches
+      // Centrico Plaza & South Avenue starter catches
       { id: 'bulbasaur', x: -6.5, z: 16, level: 4 },
       { id: 'squirtle', x: 7.5, z: 12, level: 4 },
       { id: 'mimikyu', x: -14, z: -4, level: 5 },
       { id: 'gardevoir', x: 14, z: -20, level: 6 },
-      { id: 'garchomp', x: 0, z: -46, level: 10, alpha: true },
-      // Wild Zone 1: Jaune Park
-      { id: 'greninja', x: -58, z: 32, level: 6 },
-      { id: 'umbreon', x: -72, z: 24, level: 6 },
-      { id: 'decidueye', x: -64, z: 46, level: 7 },
-      { id: 'bulbasaur', x: -80, z: 38, level: 5 },
-      { id: 'pikachu', x: -52, z: 42, level: 5 },
-      // Wild Zone 2: Rouge Quarry
-      { id: 'charizard', x: 70, z: -44, level: 8 },
-      { id: 'volcarona', x: 86, z: -52, level: 8 },
-      { id: 'tyranitar', x: 74, z: -64, level: 9 },
-      { id: 'cinderace', x: 92, z: -38, level: 7 },
-      { id: 'lucario', x: 64, z: -30, level: 7 },
-      // Wild Zone 3: Seine Canal
-      { id: 'gengar', x: -60, z: -46, level: 7 },
-      { id: 'zoroark', x: -88, z: -62, level: 8 },
-      { id: 'dragapult', x: -74, z: -74, level: 9 },
-      { id: 'squirtle', x: -62, z: -66, level: 6 },
-      { id: 'greninja', x: -88, z: -42, level: 7 },
-      // Wild Zone 4: Bleu Alley
-      { id: 'aegislash', x: 62, z: 54, level: 8 },
-      { id: 'metagross', x: 80, z: 64, level: 9 },
-      { id: 'scizor', x: 64, z: 70, level: 7 },
-      { id: 'corviknight', x: 82, z: 48, level: 8 },
-      { id: 'mimikyu', x: 54, z: 64, level: 7 },
-      // Wild Zone 5: Lumiose Meadow
-      { id: 'gardevoir', x: 82, z: 8, level: 7 },
-      { id: 'decidueye', x: 98, z: 16, level: 8 },
-      { id: 'pikachu', x: 90, z: -6, level: 6 },
-      { id: 'umbreon', x: 104, z: 4, level: 7 },
-      // Wild Zone 6: Cobalt Peak
-      { id: 'lucario', x: -10, z: -100, level: 8 },
-      { id: 'corviknight', x: -24, z: -112, level: 9 },
-      { id: 'tyranitar', x: 4, z: -120, level: 10 },
-      { id: 'dragapult', x: -12, z: -132, level: 11, alpha: true },
-      { id: 'metagross', x: -26, z: -126, level: 9 },
+      { id: 'garchomp', x: 0, z: -56, level: 10, alpha: true },
+      // Wild Zone 1: Jaune Park (-102, 54)
+      { id: 'greninja', x: -86, z: 46, level: 6 },
+      { id: 'umbreon', x: -108, z: 40, level: 6 },
+      { id: 'decidueye', x: -96, z: 68, level: 7 },
+      { id: 'bulbasaur', x: -120, z: 58, level: 5 },
+      { id: 'pikachu', x: -84, z: 62, level: 5 },
+      // Wild Zone 2: Rouge Quarry (124, -76)
+      { id: 'charizard', x: 112, z: -64, level: 8 },
+      { id: 'volcarona', x: 134, z: -72, level: 8 },
+      { id: 'tyranitar', x: 122, z: -92, level: 9 },
+      { id: 'cinderace', x: 144, z: -62, level: 7 },
+      { id: 'lucario', x: 108, z: -84, level: 7 },
+      // Wild Zone 3: Seine Canal (-120, -90)
+      { id: 'gengar', x: -98, z: -76, level: 7 },
+      { id: 'zoroark', x: -138, z: -98, level: 8 },
+      { id: 'dragapult', x: -116, z: -112, level: 9 },
+      { id: 'squirtle', x: -102, z: -104, level: 6 },
+      { id: 'greninja', x: -138, z: -74, level: 7 },
+      // Wild Zone 4: Bleu Alley (112, 96)
+      { id: 'aegislash', x: 96, z: 88, level: 8 },
+      { id: 'metagross', x: 124, z: 102, level: 9 },
+      { id: 'scizor', x: 104, z: 116, level: 7 },
+      { id: 'corviknight', x: 132, z: 82, level: 8 },
+      { id: 'mimikyu', x: 94, z: 108, level: 7 },
+      // Wild Zone 5: Lumiose Meadow (158, 8)
+      { id: 'gardevoir', x: 144, z: 10, level: 7 },
+      { id: 'decidueye', x: 164, z: 22, level: 8 },
+      { id: 'pikachu', x: 152, z: -12, level: 6 },
+      { id: 'umbreon', x: 174, z: 4, level: 7 },
+      // Wild Zone 6: Cobalt Peak (-16, -186)
+      { id: 'lucario', x: -8, z: -166, level: 8 },
+      { id: 'corviknight', x: -32, z: -180, level: 9 },
+      { id: 'tyranitar', x: 4, z: -194, level: 10 },
+      { id: 'dragapult', x: -16, z: -206, level: 11, alpha: true },
+      { id: 'metagross', x: -34, z: -198, level: 9 },
+      // Outer Ring patrols
+      { id: 'cinderace', x: -4, z: 118, level: 7 },
+      { id: 'scizor', x: 54, z: -96, level: 8 },
     ];
 
     curatedSpawns.forEach((s, idx) => {
@@ -1323,12 +1642,12 @@ export class PrismWorldEngine {
     level: number,
     isAlpha = false,
     uid?: string,
-    opts?: { isGymPokemon?: boolean; gymId?: string; engaged?: boolean },
+    opts?: { isGymPokemon?: boolean; gymId?: string; engaged?: boolean; indoor?: boolean },
   ): WildEntity {
     const species = getSpeciesById(speciesId);
     const isGym = Boolean(opts?.isGymPokemon);
     const built = buildPokemonMesh(species, { isAlpha: isAlpha || isGym });
-    const y = groundHeightAt(x, z);
+    const y = opts?.indoor ? 0 : groundHeightAt(x, z);
     built.root.position.set(x, y, z);
 
     const ringGeo = new THREE.RingGeometry(0.95, 1.35, 24);
@@ -1358,7 +1677,11 @@ export class PrismWorldEngine {
     badge.sprite.position.set(0, 2.25 * species.scale * (isAlpha || isGym ? 1.25 : 1), 0);
     built.root.add(badge.sprite);
 
-    this.scene.add(built.root);
+    if (opts?.indoor) {
+      this.interiorGroup.add(built.root);
+    } else {
+      this.overworldGroup.add(built.root);
+    }
 
     const entity: WildEntity = {
       uid: uid ?? `${speciesId}-${Date.now()}-${Math.random()}`,
@@ -1373,6 +1696,7 @@ export class PrismWorldEngine {
       root: built.root,
       bodyGroup: built.bodyGroup,
       hitMeshes: built.hitMeshes,
+      rig: built.rig,
       telegraphRing,
       badgeSprite: badge.sprite,
       badgeCanvas: badge.canvas,
@@ -1380,6 +1704,7 @@ export class PrismWorldEngine {
       pos: new THREE.Vector3(x, y, z),
       vel: new THREE.Vector3(),
       yaw: Math.random() * Math.PI * 2,
+      walkDist: Math.random() * 10,
       state: 'roam',
       stateTimer: 1 + Math.random() * 2,
       aiCooldown: 1.4 + Math.random() * 1.4,
@@ -1422,6 +1747,7 @@ export class PrismWorldEngine {
   private rebuildPartnerMesh(): void {
     if (this.partnerMesh) {
       this.scene.remove(this.partnerMesh.root);
+      this.partnerMesh = null;
     }
     this.partnerMegaHalo = null;
     this.partnerMegaRing = null;
@@ -1478,16 +1804,171 @@ export class PrismWorldEngine {
     this.scene.add(this.partnerMesh.root);
   }
 
-  public startNewGame(starterId: string): void {
-    this.starterId = starterId;
-    this.resetRunState(starterId, 'playing');
-    this.pushEvent(`${getSpeciesById(starterId).name} joins your Lumiose expedition!`, 'level');
+  private groundAtCurrentMode(x: number, z: number): number {
+    return this.locationMode === 'overworld' ? groundHeightAt(x, z) : 0;
+  }
+
+  public enterInterior(
+    mode: Exclude<LocationMode, 'overworld'>,
+    id: string,
+    returnPos: THREE.Vector3,
+    returnYaw?: number,
+  ): void {
+    this.exteriorReturnPos.set(returnPos.x, groundHeightAt(returnPos.x, returnPos.z), returnPos.z);
+    if (returnYaw !== undefined) this.exteriorReturnYaw = returnYaw;
+
+    if (this.interiorRoomRoot) {
+      this.interiorGroup.remove(this.interiorRoomRoot);
+      this.interiorRoomRoot = null;
+    }
+    this.interiorHealPadRing = null;
+    this.interiorGymBattleRing = null;
+    this.interiorStarterShowcase = null;
+
+    for (const p of this.projectiles) {
+      p.active = false;
+      p.mesh.visible = false;
+    }
+    for (const b of this.pokeballs) {
+      b.active = false;
+      b.mesh.visible = false;
+    }
+
+    this.locationMode = mode;
+    this.activeInteriorId = id;
+    this.overworldGroup.visible = false;
+    this.interiorGroup.visible = true;
+    this.weatherSystem.setIndoor(true);
+    this.scene.background = new THREE.Color(0x161f30);
+    if (this.scene.fog instanceof THREE.FogExp2) {
+      this.scene.fog.density = 0;
+    }
+    this.sunLight.intensity = 1.45;
+    this.hemiLight.intensity = 1.2;
+
+    if (mode === 'pokecenter') {
+      const pc = this.pokeCenters.find((c) => c.id === id);
+      this.activeInteriorName = pc?.name ?? 'Pokémon Center';
+      const showShowcase = !this.starterChosen;
+      const built = buildPokemonCenterInteriorMesh(showShowcase);
+      this.interiorRoomRoot = built.root;
+      this.interiorHealPadRing = built.healPadRing;
+      this.interiorStarterShowcase = built.starterShowcaseGroup;
+      this.interiorGroup.add(built.root);
+      this.playerPos.set(0, 0, showShowcase ? 2.2 : 0.9);
+      this.partnerPos.set(-1.7, 0, -0.4);
+    } else if (mode === 'gym') {
+      const gym = this.gymInstances.find((g) => g.def.id === id);
+      this.activeInteriorName = gym?.def.name ?? 'Lumiose Gym';
+      const built = buildGymInteriorMesh(gym?.def.colorHex ?? 0x38bdf8);
+      this.interiorRoomRoot = built.root;
+      this.interiorGymBattleRing = built.battleRing;
+      this.interiorGroup.add(built.root);
+      this.playerPos.set(0, 0, 7.6);
+      this.partnerPos.set(-1.8, 0, 5.2);
+    } else {
+      const h = this.houseInstances.find((x) => x.def.id === id);
+      this.activeInteriorName = h?.def.name ?? 'Lumiose Home';
+      const built = buildHouseInteriorMesh(h?.def.accentHex ?? 0x10b981);
+      this.interiorRoomRoot = built.root;
+      this.interiorGroup.add(built.root);
+      this.playerPos.set(0, 0, 3.8);
+      this.partnerPos.set(-1.5, 0, 2.4);
+    }
+
+    this.playerVel.set(0, 0, 0);
+    this.onGround = true;
+    this.yaw = 0;
+    this.trainerYaw = Math.PI;
+    this.partnerYaw = Math.PI;
+    this.pitch = -0.15;
+
+    this.trainerMesh.root.position.copy(this.playerPos);
+    this.trainerMesh.root.rotation.y = this.trainerYaw;
+    if (this.partnerMesh) {
+      this.partnerMesh.root.position.copy(this.partnerPos);
+      this.partnerMesh.root.rotation.y = this.partnerYaw;
+    }
+    this.updateNearbyPrompt();
     this.emitHudSnapshot();
   }
 
-  public resetRunState(starterId: string, nextPhase: GamePhase): void {
+  public exitInterior(): void {
+    if (this.locationMode === 'overworld') return;
+    if (this.locationMode === 'pokecenter' && !this.starterChosen) {
+      this.pushEvent('Choose your starter Pokémon at the Center pedestal first!', 'quest');
+      this.openStarterModal();
+      return;
+    }
+
+    if (this.locationMode === 'gym' && this.activeGymId) {
+      for (let i = this.wilds.length - 1; i >= 0; i--) {
+        if (this.wilds[i].isGymPokemon) {
+          this.wilds[i].root.parent?.remove(this.wilds[i].root);
+          this.wilds.splice(i, 1);
+        }
+      }
+      this.gymStages.set(this.activeGymId, -1);
+      this.activeGymId = null;
+      this.refreshGymSigns();
+    }
+
+    if (this.interiorRoomRoot) {
+      this.interiorGroup.remove(this.interiorRoomRoot);
+      this.interiorRoomRoot = null;
+    }
+    this.interiorHealPadRing = null;
+    this.interiorGymBattleRing = null;
+    this.interiorStarterShowcase = null;
+
+    this.locationMode = 'overworld';
+    this.activeInteriorId = null;
+    this.activeInteriorName = 'Lumiose City';
+    this.overworldGroup.visible = true;
+    this.interiorGroup.visible = false;
+    this.weatherSystem.setIndoor(false);
+
+    this.playerPos.set(
+      this.exteriorReturnPos.x,
+      groundHeightAt(this.exteriorReturnPos.x, this.exteriorReturnPos.z),
+      this.exteriorReturnPos.z,
+    );
+    this.playerVel.set(0, 0, 0);
+    this.onGround = true;
+    this.yaw = this.exteriorReturnYaw;
+    this.trainerYaw = this.yaw + Math.PI;
+    this.pitch = -0.18;
+
+    this.partnerPos.set(this.playerPos.x - 1.5, this.playerPos.y, this.playerPos.z - 1.5);
+    this.partnerPos.y = groundHeightAt(this.partnerPos.x, this.partnerPos.z);
+
+    this.trainerMesh.root.position.copy(this.playerPos);
+    this.trainerMesh.root.rotation.y = this.trainerYaw;
+    if (this.partnerMesh) {
+      this.partnerMesh.root.position.copy(this.partnerPos);
+      this.partnerMesh.root.rotation.y = this.trainerYaw;
+    }
+
+    this.pushEvent('Stepped out into Lumiose City!', 'loot');
+    this.updateNearbyPrompt();
+    this.emitHudSnapshot();
+  }
+
+  public startNewGame(starterId = 'pichu'): void {
+    this.starterId = starterId;
+    this.resetRunState(starterId, 'playing');
+    this.pushEvent(
+      'Welcome to Centrico South Pokémon Center! Step up to the pedestal to choose your starter.',
+      'quest',
+    );
+    this.emitHudSnapshot();
+  }
+
+  public resetRunState(starterId = 'pichu', nextPhase: GamePhase = 'title'): void {
     this.phase = nextPhase;
     this.starterId = starterId;
+    this.starterChosen = false;
+    this.starterModalOpen = false;
     document.body.dataset.state =
       nextPhase === 'victory' || nextPhase === 'gameover' ? 'gameover' : nextPhase;
 
@@ -1500,23 +1981,22 @@ export class PrismWorldEngine {
     this.trauma = 0;
     this.outcomeReason = '';
 
-    this.playerPos.set(SPAWN_POS.x, groundHeightAt(SPAWN_POS.x, SPAWN_POS.z), SPAWN_POS.z);
-    this.playerVel.set(0, 0, 0);
-    this.yaw = 0;
-    this.trainerYaw = Math.PI;
-    this.pitch = -0.18;
-    this.onGround = true;
+    if (this.interiorRoomRoot) {
+      this.interiorGroup.remove(this.interiorRoomRoot);
+      this.interiorRoomRoot = null;
+    }
+    this.interiorHealPadRing = null;
+    this.interiorGymBattleRing = null;
+    this.interiorStarterShowcase = null;
 
-    this.trainerMesh.root.visible = nextPhase !== 'title';
-    this.trainerMesh.root.position.copy(this.playerPos);
-    this.trainerMesh.root.rotation.y = this.trainerYaw;
-
-    const starter = createPartyPokemon(starterId, 5, 'clear', 'starter-1');
-    this.party = [starter];
+    this.party = [];
     this.activePartyIndex = 0;
-    this.pokedexCaught = new Set([starterId]);
+    this.pokedexCaught = new Set();
     this.balls = { poke: 18, great: 6, ultra: 3 };
     this.berries = 4;
+    this.pokedollars = 1200;
+    this.ownedHouseIds = new Set();
+    this.houseModalTarget = null;
     this.selectedBall = 'poke';
     this.megaCharge = 55;
     this.isMegaActive = false;
@@ -1536,6 +2016,7 @@ export class PrismWorldEngine {
     this.activeGymId = null;
     for (const g of LUMIOSE_GYMS) this.gymStages.set(g.id, -1);
     this.refreshGymSigns();
+    this.refreshHouseSigns();
     this.nearbyPrompt = null;
     this.nurseJoyCenterName = null;
     this.vsBanner = null;
@@ -1546,16 +2027,12 @@ export class PrismWorldEngine {
     this.partnerCastTimer = 0;
 
     this.stats = {
-      caughtCount: 1,
+      caughtCount: 0,
       defeatedCount: 0,
       propsDestroyed: 0,
       alphaDefeated: false,
       elapsedSeconds: 0,
     };
-
-    this.partnerPos.set(this.playerPos.x - 1.6, this.playerPos.y, this.playerPos.z - 2.0);
-    this.partnerPos.y = groundHeightAt(this.partnerPos.x, this.partnerPos.z);
-    this.rebuildPartnerMesh();
 
     for (const prop of this.destructibles) {
       prop.alive = true;
@@ -1565,11 +2042,38 @@ export class PrismWorldEngine {
     }
 
     for (const w of this.wilds) {
-      this.scene.remove(w.root);
+      w.root.parent?.remove(w.root);
     }
     this.wilds = [];
     this.populateInitialWilds();
-    this.emitHudSnapshot();
+
+    this.trainerMesh.root.visible = nextPhase !== 'title';
+
+    if (nextPhase === 'playing') {
+      const southCenter =
+        this.pokeCenters.find((c) => c.id === 'center-south') ?? this.pokeCenters[0];
+      this.rebuildPartnerMesh();
+      this.enterInterior('pokecenter', southCenter.id, southCenter.padPos, southCenter.yaw + Math.PI);
+    } else {
+      this.locationMode = 'overworld';
+      this.activeInteriorId = null;
+      this.activeInteriorName = 'Lumiose City';
+      this.overworldGroup.visible = true;
+      this.interiorGroup.visible = false;
+      this.weatherSystem.setIndoor(false);
+      this.playerPos.set(SPAWN_POS.x, groundHeightAt(SPAWN_POS.x, SPAWN_POS.z), SPAWN_POS.z);
+      this.playerVel.set(0, 0, 0);
+      this.yaw = 0;
+      this.trainerYaw = Math.PI;
+      this.pitch = -0.18;
+      this.onGround = true;
+      this.trainerMesh.root.position.copy(this.playerPos);
+      this.trainerMesh.root.rotation.y = this.trainerYaw;
+      this.partnerPos.set(this.playerPos.x - 1.6, this.playerPos.y, this.playerPos.z - 2.0);
+      this.partnerPos.y = groundHeightAt(this.partnerPos.x, this.partnerPos.z);
+      this.rebuildPartnerMesh();
+      this.emitHudSnapshot();
+    }
   }
 
   public setPhase(nextPhase: GamePhase): void {
@@ -1620,7 +2124,7 @@ export class PrismWorldEngine {
   }
 
   public useBerry(): void {
-    if (this.phase !== 'playing' || this.nurseJoyCenterName) return;
+    if (this.phase !== 'playing' || this.nurseJoyCenterName || this.houseModalTarget) return;
     if (this.berries <= 0) return;
     const active = this.party[this.activePartyIndex];
     if (!active || active.hp >= active.maxHp) return;
@@ -1633,7 +2137,7 @@ export class PrismWorldEngine {
   }
 
   public triggerMegaEvolve(): void {
-    if (this.phase !== 'playing' || this.nurseJoyCenterName) return;
+    if (this.phase !== 'playing' || this.nurseJoyCenterName || this.houseModalTarget) return;
     if (this.isMegaActive || this.megaCharge < 100) return;
     const active = this.party[this.activePartyIndex];
     if (!active || active.hp <= 0) return;
@@ -1657,7 +2161,7 @@ export class PrismWorldEngine {
   }
 
   public toggleRecallPartner(): void {
-    if (this.phase !== 'playing' || this.nurseJoyCenterName) return;
+    if (this.phase !== 'playing' || this.nurseJoyCenterName || this.houseModalTarget) return;
     const active = this.party[this.activePartyIndex];
     if (!active) return;
     this.partnerRecalled = !this.partnerRecalled;
@@ -1673,8 +2177,63 @@ export class PrismWorldEngine {
     this.emitHudSnapshot();
   }
 
+  public openStarterModal(): void {
+    if (this.phase !== 'playing' || this.starterChosen) return;
+    this.heldKeys.clear();
+    this.justPressed.clear();
+    document.exitPointerLock?.();
+    this.starterModalOpen = true;
+    this.emitHudSnapshot();
+  }
+
+  public closeStarterModal(): void {
+    this.starterModalOpen = false;
+    this.emitHudSnapshot();
+  }
+
+  public chooseStarter(speciesId: string): void {
+    if (this.starterChosen) return;
+    const sp = getSpeciesById(speciesId);
+    this.starterId = sp.id;
+    this.starterChosen = true;
+    this.starterModalOpen = false;
+
+    const starter = createPartyPokemon(sp.id, 5, 'clear', 'starter-1');
+    this.party = [starter];
+    this.activePartyIndex = 0;
+    this.pokedexCaught.add(sp.id);
+    this.stats.caughtCount = 1;
+
+    if (this.interiorStarterShowcase) {
+      this.interiorStarterShowcase.visible = false;
+    }
+
+    this.partnerRecalled = false;
+    this.partnerPos.set(
+      THREE.MathUtils.clamp(this.playerPos.x - 1.6, -9.2, 9.2),
+      0,
+      THREE.MathUtils.clamp(this.playerPos.z - 0.8, -2.8, 7.0),
+    );
+    this.partnerYaw = this.trainerYaw;
+    this.rebuildPartnerMesh();
+
+    soundEngine.playQuestComplete();
+    this.spawnBurst(this.partnerPos, sp.primaryColor, 26, 7);
+    this.pushEvent(
+      `${sp.name} chose you! Step outside or check the Quest Board.`,
+      'level',
+    );
+    this.updateNearbyPrompt();
+    this.emitHudSnapshot();
+  }
+
   public closeNurseJoy(): void {
     this.nurseJoyCenterName = null;
+    this.emitHudSnapshot();
+  }
+
+  public closeHouseModal(): void {
+    this.houseModalTarget = null;
     this.emitHudSnapshot();
   }
 
@@ -1692,24 +2251,123 @@ export class PrismWorldEngine {
     this.emitHudSnapshot();
   }
 
+  public buyShopItem(item: BallType | 'berry'): boolean {
+    const prices: Record<BallType | 'berry', number> = {
+      poke: 100,
+      great: 250,
+      ultra: 500,
+      berry: 150,
+    };
+    const cost = prices[item];
+    if (this.pokedollars < cost) {
+      this.pushEvent(`Need ₽ ${cost} for that item!`, 'resist');
+      return false;
+    }
+    this.pokedollars -= cost;
+    if (item === 'berry') {
+      this.berries += 1;
+      this.pushEvent('Purchased Oran Berry (-₽ 150)', 'loot');
+    } else {
+      this.balls[item] += 1;
+      this.pushEvent(`Purchased ${BALL_LABELS[item]} (-₽ ${cost})`, 'loot');
+    }
+    soundEngine.playLevelUp();
+    this.emitHudSnapshot();
+    return true;
+  }
+
+  public buyHouse(houseId: string): boolean {
+    const house = this.houseInstances.find((h) => h.def.id === houseId);
+    if (!house) return false;
+    if (this.ownedHouseIds.has(houseId)) {
+      this.houseModalTarget = null;
+      this.enterInterior('house', house.def.id, house.porchPos, house.def.position.yaw + Math.PI);
+      return true;
+    }
+    if (this.pokedollars < house.def.price) {
+      this.pushEvent(`Need ₽ ${house.def.price.toLocaleString()} to buy ${house.def.name}!`, 'resist');
+      return false;
+    }
+    this.pokedollars -= house.def.price;
+    this.ownedHouseIds.add(houseId);
+    this.houseModalTarget = null;
+    this.refreshHouseSigns();
+    soundEngine.playQuestComplete();
+    this.spawnBurst(house.porchPos, 0x34d399, 24, 7);
+    this.pushEvent(`Purchased ${house.def.name}! Press [B] to step inside.`, 'quest');
+    this.recordQuestEvent('buy_house');
+    this.updateNearbyPrompt();
+    this.emitHudSnapshot();
+    return true;
+  }
+
   public triggerNearbyInteraction(): void {
     if (this.phase !== 'playing' || !this.nearbyPrompt) return;
 
-    if (this.nearbyPrompt.kind === 'pokemon_center') {
+    const p = this.nearbyPrompt;
+    if (p.kind === 'choose_starter') {
+      this.openStarterModal();
+    } else if (p.kind === 'pokemon_center') {
       if (this.nurseJoyCenterName) {
         this.closeNurseJoy();
       } else {
         this.heldKeys.clear();
         this.justPressed.clear();
         document.exitPointerLock?.();
-        this.nurseJoyCenterName = this.nearbyPrompt.title;
+        this.nurseJoyCenterName = p.title;
         soundEngine.playCenterHeal();
         this.emitHudSnapshot();
       }
-    } else if (this.nearbyPrompt.kind === 'gym') {
-      this.startGymBattle(this.nearbyPrompt.id);
-    } else if (this.nearbyPrompt.kind === 'wild_challenge') {
-      const target = this.wilds.find((w) => w.uid === this.nearbyPrompt?.id);
+    } else if (p.kind === 'enter_pokecenter') {
+      const pc = this.pokeCenters.find((c) => c.id === p.id);
+      if (pc) {
+        this.enterInterior('pokecenter', pc.id, pc.padPos, pc.yaw + Math.PI);
+      }
+    } else if (p.kind === 'quest_board') {
+      this.heldKeys.clear();
+      this.justPressed.clear();
+      document.exitPointerLock?.();
+      this.onOpenJournal?.();
+    } else if (p.kind === 'exit_interior') {
+      this.exitInterior();
+    } else if (p.kind === 'enter_gym') {
+      const gym = this.gymInstances.find((g) => g.def.id === p.id);
+      if (gym) {
+        this.enterInterior('gym', gym.def.id, gym.entryPos, gym.yaw + Math.PI);
+      }
+    } else if (p.kind === 'gym') {
+      this.startGymBattle(p.id);
+    } else if (p.kind === 'house_for_sale') {
+      const house = this.houseInstances.find((h) => h.def.id === p.id);
+      if (house) {
+        this.heldKeys.clear();
+        this.justPressed.clear();
+        document.exitPointerLock?.();
+        this.houseModalTarget = {
+          id: house.def.id,
+          name: house.def.name,
+          district: house.def.district,
+          price: house.def.price,
+          owned: this.ownedHouseIds.has(house.def.id),
+          position: { x: house.def.position.x, z: house.def.position.z },
+        };
+        this.emitHudSnapshot();
+      }
+    } else if (p.kind === 'enter_house') {
+      const house = this.houseInstances.find((h) => h.def.id === p.id);
+      if (house) {
+        this.enterInterior('house', house.def.id, house.porchPos, house.def.position.yaw + Math.PI);
+      }
+    } else if (p.kind === 'house_bed') {
+      for (const mon of this.party) {
+        mon.hp = mon.maxHp;
+      }
+      soundEngine.playCenterHeal();
+      this.spawnBurst(this.playerPos, 0x34d399, 20, 6);
+      this.pushEvent('Rested at home! Party fully healed.', 'quest');
+      this.emitHudSnapshot();
+    } else if (p.kind === 'wild_challenge') {
+      const target = this.wilds.find((w) => w.uid === p.id);
       if (target && !target.engaged) {
         this.engageWildPokemon(target);
         this.vsBanner = {
@@ -1750,7 +2408,10 @@ export class PrismWorldEngine {
       return;
     }
 
-    // Disengage any roaming wilds so Gym battle stays clean 1v1
+    if (this.locationMode !== 'gym' || this.activeInteriorId !== gymId) {
+      this.enterInterior('gym', gymId, gymInst.entryPos, gymInst.yaw + Math.PI);
+    }
+
     for (const w of this.wilds) {
       if (w.engaged && !w.isGymPokemon) {
         w.engaged = false;
@@ -1769,12 +2430,12 @@ export class PrismWorldEngine {
     const first = gymInst.def.roster[0];
     this.spawnWildPokemon(
       first.speciesId,
-      gymInst.pos.x,
-      gymInst.pos.z,
+      0,
+      -3.5,
       first.level,
       false,
       `gym-${gymId}-0`,
-      { isGymPokemon: true, gymId, engaged: true },
+      { isGymPokemon: true, gymId, engaged: true, indoor: true },
     );
     this.vsBanner = {
       opponentName: `Leader ${gymInst.def.leaderName}`,
@@ -1797,6 +2458,7 @@ export class PrismWorldEngine {
     for (const q of newlyCompleted) {
       soundEngine.playQuestComplete();
       this.addZaPoints(q.rewardZaPoints);
+      this.pokedollars += q.rewardPokedollars;
       if (q.id === 'q-wild-catch') this.balls.ultra += 3;
       if (q.id === 'q-mega-crystal') this.megaCharge = Math.min(100, this.megaCharge + 50);
       if (q.id === 'q-poke-center') this.balls.great += 3;
@@ -1856,9 +2518,21 @@ export class PrismWorldEngine {
 
   private onKeyDown = (e: KeyboardEvent) => {
     if (this.phase !== 'playing') return;
+    if (this.starterModalOpen) {
+      if (e.code === 'KeyB') {
+        this.closeStarterModal();
+      }
+      return;
+    }
     if (this.nurseJoyCenterName) {
       if (e.code === 'KeyB') {
         this.closeNurseJoy();
+      }
+      return;
+    }
+    if (this.houseModalTarget) {
+      if (e.code === 'KeyB') {
+        this.closeHouseModal();
       }
       return;
     }
@@ -1924,7 +2598,7 @@ export class PrismWorldEngine {
   };
 
   private onMouseDown = (e: MouseEvent) => {
-    if (this.phase !== 'playing' || this.nurseJoyCenterName) return;
+    if (this.phase !== 'playing' || this.starterModalOpen || this.nurseJoyCenterName || this.houseModalTarget) return;
     if (e.button === 0) {
       if (!this.pointerLocked && this.renderer.domElement.requestPointerLock) {
         try {
@@ -1943,7 +2617,7 @@ export class PrismWorldEngine {
   };
 
   private onMouseMove = (e: MouseEvent) => {
-    if (this.phase !== 'playing' || this.nurseJoyCenterName) return;
+    if (this.phase !== 'playing' || this.starterModalOpen || this.nurseJoyCenterName || this.houseModalTarget) return;
     if (this.pointerLocked) {
       this.yaw -= e.movementX * 0.0022;
       this.pitch = THREE.MathUtils.clamp(this.pitch - e.movementY * 0.002, -0.82, 0.55);
@@ -2001,7 +2675,7 @@ export class PrismWorldEngine {
   }
 
   public triggerPartnerMove(slotIndex: 0 | 1 | 2 | 3): void {
-    if (this.phase !== 'playing' || this.nurseJoyCenterName) return;
+    if (this.phase !== 'playing' || this.nurseJoyCenterName || this.houseModalTarget) return;
     const active = this.party[this.activePartyIndex];
     if (!active || active.hp <= 0) return;
     if (this.moveCds[slotIndex] > 0) return;
@@ -2067,15 +2741,18 @@ export class PrismWorldEngine {
       soundEngine.playQuickAttack(true);
 
       let hitSomething = false;
-      for (const prop of this.destructibles) {
-        if (!prop.alive) continue;
-        if (prop.pos.distanceTo(strikeCenter) < 4.5 || prop.pos.distanceTo(origin) < 3.5) {
-          this.damageDestructible(prop, move.destroysProps);
-          hitSomething = true;
+      if (this.locationMode === 'overworld') {
+        for (const prop of this.destructibles) {
+          if (!prop.alive) continue;
+          if (prop.pos.distanceTo(strikeCenter) < 4.5 || prop.pos.distanceTo(origin) < 3.5) {
+            this.damageDestructible(prop, move.destroysProps);
+            hitSomething = true;
+          }
         }
       }
       for (const w of this.wilds) {
         if (w.state === 'ko' || w.state === 'capturing') continue;
+        if (this.locationMode === 'gym' ? !w.isGymPokemon : this.locationMode === 'overworld' ? w.isGymPokemon : true) continue;
         if (w.pos.distanceTo(strikeCenter) < 4.8 || w.pos.distanceTo(origin) < 3.8) {
           this.engageWildPokemon(w);
           const res = calculateCombatDamage({
@@ -2103,7 +2780,7 @@ export class PrismWorldEngine {
         0,
         this.partnerPos.z + dir.z * reach,
       );
-      center.y = groundHeightAt(center.x, center.z) + 0.3;
+      center.y = this.groundAtCurrentMode(center.x, center.z) + 0.3;
 
       const radius = (move.aoeRadius ?? 9.5) * (this.isMegaActive ? 1.2 : 1.0);
       const ringSlot = this.aoeRings.find((r) => !r.active);
@@ -2124,14 +2801,16 @@ export class PrismWorldEngine {
       soundEngine.playAoeRing();
       this.trauma = Math.min(1, this.trauma + 0.25);
 
-      for (const prop of this.destructibles) {
-        if (prop.alive && prop.pos.distanceTo(center) <= radius) {
-          this.damageDestructible(prop, move.destroysProps);
+      if (this.locationMode === 'overworld') {
+        for (const prop of this.destructibles) {
+          if (prop.alive && prop.pos.distanceTo(center) <= radius) {
+            this.damageDestructible(prop, move.destroysProps);
+          }
         }
       }
       for (const w of this.wilds) {
         if (w.state === 'ko' || w.state === 'capturing') continue;
-        // Opt-in rule: AoE rings only damage already-engaged foes OR the currently targeted wild Pokémon
+        if (this.locationMode === 'gym' ? !w.isGymPokemon : this.locationMode === 'overworld' ? w.isGymPokemon : true) continue;
         if (!w.engaged && w !== this.lockedWild) continue;
         if (w.pos.distanceTo(center) <= radius) {
           this.engageWildPokemon(w);
@@ -2178,13 +2857,16 @@ export class PrismWorldEngine {
         return pt.distanceTo(closest);
       };
 
-      for (const prop of this.destructibles) {
-        if (prop.alive && checkSegDist(prop.pos) < 2.6) {
-          this.damageDestructible(prop, move.destroysProps);
+      if (this.locationMode === 'overworld') {
+        for (const prop of this.destructibles) {
+          if (prop.alive && checkSegDist(prop.pos) < 2.6) {
+            this.damageDestructible(prop, move.destroysProps);
+          }
         }
       }
       for (const w of this.wilds) {
         if (w.state === 'ko' || w.state === 'capturing') continue;
+        if (this.locationMode === 'gym' ? !w.isGymPokemon : this.locationMode === 'overworld' ? w.isGymPokemon : true) continue;
         if (checkSegDist(w.pos) < 2.4 * w.species.scale) {
           this.engageWildPokemon(w);
           const res = calculateCombatDamage({
@@ -2207,7 +2889,7 @@ export class PrismWorldEngine {
   }
 
   public triggerGuardDodge(): void {
-    if (this.phase !== 'playing' || this.nurseJoyCenterName || this.dodgeCd > 0) return;
+    if (this.phase !== 'playing' || this.nurseJoyCenterName || this.houseModalTarget || this.dodgeCd > 0) return;
     this.dodgeCd = 3.2;
     this.guardTimer = 1.5;
     const active = this.party[this.activePartyIndex];
@@ -2221,7 +2903,11 @@ export class PrismWorldEngine {
   }
 
   public throwPokeball(): void {
-    if (this.phase !== 'playing' || this.nurseJoyCenterName) return;
+    if (this.phase !== 'playing' || this.starterModalOpen || this.nurseJoyCenterName || this.houseModalTarget) return;
+    if (!this.starterChosen) {
+      this.pushEvent('Choose your starter Pokémon at the Center pedestal first!', 'quest');
+      return;
+    }
     if (this.balls[this.selectedBall] <= 0) {
       this.pushEvent(`Out of ${BALL_LABELS[this.selectedBall]}s! Visit a Pokémon Center.`, 'resist');
       return;
@@ -2306,22 +2992,25 @@ export class PrismWorldEngine {
       if (prop.kind === 'crystal_boulder') {
         this.balls.great += 2;
         this.balls.ultra += 1;
+        this.pokedollars += 120;
         if (!this.isMegaActive) {
           this.megaCharge = Math.min(100, this.megaCharge + 28);
         }
         this.grantPartnerXp(28);
         this.addZaPoints(25);
-        this.pushEvent('Mega Crystal: +28% Mega, +2 Great, +1 Ultra!', 'mega');
+        this.pushEvent('Mega Crystal: +₽120, +28% Mega, +2 Great, +1 Ultra!', 'mega');
         this.recordQuestEvent('shatter_crystal');
       } else if (prop.kind === 'timber_crate') {
         this.balls.poke += 3;
         this.berries += 1;
+        this.pokedollars += 80;
         this.grantPartnerXp(18);
         this.addZaPoints(15);
-        this.pushEvent('Quasartico Crate: +3 Poké Balls, +1 Berry!', 'loot');
+        this.pushEvent('Supply Crate: +₽80, +3 Poké Balls, +1 Berry!', 'loot');
       } else {
+        this.pokedollars += 100;
         this.addZaPoints(20);
-        this.pushEvent('Holo-Pylon Overloaded!', 'super');
+        this.pushEvent('Holo-Pylon Overloaded! (+₽100)', 'super');
         for (const w of this.wilds) {
           if (w.state === 'ko' || w.state === 'capturing' || !w.engaged) continue;
           if (w.pos.distanceTo(prop.pos) < 11.5) {
@@ -2339,9 +3028,19 @@ export class PrismWorldEngine {
   private grantPartnerXp(xp: number): void {
     const active = this.party[this.activePartyIndex];
     if (!active) return;
-    const { updated, leveledUp } = awardPokemonXp(active, xp);
+    const { updated, leveledUp, evolvedFrom, evolvedTo } = awardPokemonXp(active, xp);
     this.party[this.activePartyIndex] = updated;
-    if (leveledUp) {
+    if (evolvedTo && evolvedFrom) {
+      this.pokedexCaught.add(updated.speciesId);
+      this.rebuildPartnerMesh();
+      soundEngine.playMegaEvolve();
+      const evolvedSp = getSpeciesById(updated.speciesId);
+      this.spawnBurst(this.partnerPos, evolvedSp.megaColor, 28, 9);
+      this.pushEvent(
+        `What?! ${evolvedFrom} evolved into ${evolvedTo} (Lv. ${updated.level})!`,
+        'mega',
+      );
+    } else if (leveledUp) {
       soundEngine.playLevelUp();
       this.spawnBurst(this.partnerPos, 0xfacc15, 20, 8);
       this.pushEvent(`${updated.nickname} reached Lv. ${updated.level}!`, 'level');
@@ -2371,6 +3070,8 @@ export class PrismWorldEngine {
       this.stats.defeatedCount += 1;
       this.royaleWins += 1;
       const xp = wild.level * (wild.isAlpha ? 30 : wild.isGymPokemon ? 26 : 18);
+      const money = wild.isAlpha ? 500 : wild.isGymPokemon ? 250 : 120 + wild.level * 12;
+      this.pokedollars += money;
       this.grantPartnerXp(xp);
       this.addZaPoints(wild.isAlpha ? 300 : wild.isGymPokemon ? 90 : 55);
       this.hitstopTimer = 0.055;
@@ -2382,12 +3083,14 @@ export class PrismWorldEngine {
       } else if (wild.isAlpha) {
         this.stats.alphaDefeated = true;
         this.outcomeReason = `Defeated Alpha ${wild.species.name} beneath Lumiose Prism Tower!`;
-        this.pushEvent(`Alpha ${wild.species.name} defeated!`, 'capture');
+        this.pushEvent(`Alpha ${wild.species.name} defeated (+₽${money})!`, 'capture');
         setTimeout(() => {
           if (!this.disposed && this.phase === 'playing') {
             this.setPhase('victory');
           }
         }, 900);
+      } else {
+        this.pushEvent(`Defeated ${wild.species.name} (+₽${money})!`, 'loot');
       }
       this.emitHudSnapshot();
     }
@@ -2403,15 +3106,15 @@ export class PrismWorldEngine {
       this.gymStages.set(gymId, nextStage);
       const nextMon = gymInst.def.roster[nextStage];
       setTimeout(() => {
-        if (this.disposed || this.phase !== 'playing') return;
+        if (this.disposed || this.phase !== 'playing' || this.locationMode !== 'gym') return;
         this.spawnWildPokemon(
           nextMon.speciesId,
-          gymInst.pos.x,
-          gymInst.pos.z,
+          0,
+          -3.5,
           nextMon.level,
           false,
           `gym-${gymId}-${nextStage}`,
-          { isGymPokemon: true, gymId, engaged: true },
+          { isGymPokemon: true, gymId, engaged: true, indoor: true },
         );
         soundEngine.playTelegraph();
         this.pushEvent(
@@ -2427,11 +3130,12 @@ export class PrismWorldEngine {
       this.clearedGyms.add(gymId);
       this.badges.add(gymInst.def.badgeName);
       this.balls.ultra += 3;
+      this.pokedollars += 1500;
       this.megaCharge = 100;
       this.addZaPoints(200);
       this.refreshGymSigns();
       soundEngine.playQuestComplete();
-      this.pushEvent(`Earned the ${gymInst.def.badgeName} from ${gymInst.def.leaderName}!`, 'quest');
+      this.pushEvent(`Earned ${gymInst.def.badgeName} + ₽ 1,500 from ${gymInst.def.leaderName}!`, 'quest');
       this.recordQuestEvent('clear_gym');
 
       if (this.clearedGyms.size >= LUMIOSE_GYMS.length) {
@@ -2446,38 +3150,177 @@ export class PrismWorldEngine {
   }
 
   private updateNearbyPrompt(): void {
-    // 1. Check nearby Pokemon Centers
-    for (const pc of this.pokeCenters) {
-      if (this.playerPos.distanceTo(pc.padPos) < 7.2 || this.playerPos.distanceTo(pc.pos) < 11.8) {
+    if (this.locationMode === 'pokecenter') {
+      if (this.playerPos.z > 5.8 && Math.abs(this.playerPos.x) < 3.4) {
+        if (!this.starterChosen) {
+          this.nearbyPrompt = {
+            kind: 'choose_starter',
+            id: 'starter-pedestal',
+            title: 'Choose a Starter First',
+            subtitle: 'Pick your Partner Pokémon at the Center pedestal before heading outside',
+            actionLabel: '[B] Choose Starter',
+          };
+        } else {
+          this.nearbyPrompt = {
+            kind: 'exit_interior',
+            id: 'exit-center',
+            title: 'Exit to Lumiose City',
+            subtitle: 'Step outside onto Centrico Boulevard',
+            actionLabel: '[B] Go Outside',
+          };
+        }
+        return;
+      }
+      if (this.playerPos.distanceTo(new THREE.Vector3(-6.2, 0, -3.6)) < 4.4) {
         this.nearbyPrompt = {
-          kind: 'pokemon_center',
-          id: pc.id,
-          title: pc.name,
-          subtitle: 'Restore full party HP & restock Poké Balls',
-          actionLabel: '[B] Heal Team',
+          kind: 'quest_board',
+          id: 'quest-board',
+          title: 'Lumiose Quest Board',
+          subtitle: 'View Missions, Gym Progress, Houses & Pokédex',
+          actionLabel: '[B] Open Quests',
         };
         return;
       }
+      if (this.playerPos.distanceTo(new THREE.Vector3(6.8, 0, -3.6)) < 4.2) {
+        this.nearbyPrompt = {
+          kind: 'pokemon_center',
+          id: this.activeInteriorId ?? 'center',
+          title: `${this.activeInteriorName} · Poké Mart`,
+          subtitle: 'Heal Party & Spend ₽ on Poké Balls & Berries',
+          actionLabel: '[B] Open Mart',
+        };
+        return;
+      }
+      if (
+        !this.starterChosen &&
+        this.playerPos.z > -2.1 &&
+        this.playerPos.distanceTo(new THREE.Vector3(0, 0, -0.95)) < 5.6
+      ) {
+        this.nearbyPrompt = {
+          kind: 'choose_starter',
+          id: 'starter-pedestal',
+          title: 'Lumiose Starter Showcase',
+          subtitle: 'Choose Pichu, Riolu, Froakie, or Scorbunny',
+          actionLabel: '[B] Choose Starter',
+        };
+        return;
+      }
+      if (this.playerPos.distanceTo(new THREE.Vector3(0, 0, -3.2)) < 5.2) {
+        this.nearbyPrompt = {
+          kind: 'pokemon_center',
+          id: this.activeInteriorId ?? 'center',
+          title: this.activeInteriorName,
+          subtitle: 'Nurse Joy: Restore full party & open Poké Mart',
+          actionLabel: '[B] Talk to Nurse Joy',
+        };
+        return;
+      }
+      this.nearbyPrompt = null;
+      return;
     }
 
-    // 2. Check nearby Gyms
-    if (!this.activeGymId) {
-      for (const gym of this.gymInstances) {
-        if (this.clearedGyms.has(gym.def.id)) continue;
-        if (this.playerPos.distanceTo(gym.pos) < 12.0) {
+    if (this.locationMode === 'gym') {
+      if (!this.activeGymId && this.playerPos.z > 9.4 && Math.abs(this.playerPos.x) < 3.6) {
+        this.nearbyPrompt = {
+          kind: 'exit_interior',
+          id: 'exit-gym',
+          title: 'Exit Gym Building',
+          subtitle: 'Return to Lumiose City',
+          actionLabel: '[B] Go Outside',
+        };
+        return;
+      }
+      if (!this.activeGymId) {
+        const gym = this.gymInstances.find((g) => g.def.id === this.activeInteriorId);
+        if (gym && !this.clearedGyms.has(gym.def.id) && this.playerPos.z < 6.0) {
           this.nearbyPrompt = {
             kind: 'gym',
             id: gym.def.id,
             title: `${gym.def.name} · Leader ${gym.def.leaderName}`,
             subtitle: `${gym.def.specialty} Gym · ${gym.def.roster.length} Pokémon`,
-            actionLabel: `[B] Challenge ${gym.def.leaderName}`,
+            actionLabel: `[B] Battle ${gym.def.leaderName}`,
           };
           return;
         }
       }
+      this.nearbyPrompt = null;
+      return;
     }
 
-    // 3. Check targeted peaceful wild Pokemon to offer opt-in challenge
+    if (this.locationMode === 'house') {
+      if (this.playerPos.z > 4.8 && Math.abs(this.playerPos.x) < 3.2) {
+        this.nearbyPrompt = {
+          kind: 'exit_interior',
+          id: 'exit-house',
+          title: 'Exit Home',
+          subtitle: 'Step outside into Lumiose City',
+          actionLabel: '[B] Go Outside',
+        };
+        return;
+      }
+      if (this.playerPos.distanceTo(new THREE.Vector3(-5.8, 0, -4.4)) < 4.4) {
+        this.nearbyPrompt = {
+          kind: 'house_bed',
+          id: 'house-bed',
+          title: 'Cozy Trainer Bed',
+          subtitle: 'Rest to restore your party to 100% HP',
+          actionLabel: '[B] Rest & Heal',
+        };
+        return;
+      }
+      this.nearbyPrompt = null;
+      return;
+    }
+
+    // Overworld prompts:
+    for (const pc of this.pokeCenters) {
+      if (this.playerPos.distanceTo(pc.padPos) < 5.6 || this.playerPos.distanceTo(pc.pos) < 8.6) {
+        this.nearbyPrompt = {
+          kind: 'enter_pokecenter',
+          id: pc.id,
+          title: pc.name,
+          subtitle: 'Nurse Joy, Poké Mart & Quest Board inside',
+          actionLabel: '[B] Enter Center',
+        };
+        return;
+      }
+    }
+
+    for (const gym of this.gymInstances) {
+      if (this.playerPos.distanceTo(gym.entryPos) < 6.4 || this.playerPos.distanceTo(gym.pos) < 12.2) {
+        this.nearbyPrompt = {
+          kind: 'enter_gym',
+          id: gym.def.id,
+          title: gym.def.name,
+          subtitle: `Leader ${gym.def.leaderName} · ${gym.def.specialty} Gym Building`,
+          actionLabel: `[B] Enter Gym`,
+        };
+        return;
+      }
+    }
+
+    for (const h of this.houseInstances) {
+      if (this.playerPos.distanceTo(h.porchPos) < 5.6 || this.playerPos.distanceTo(h.pos) < 8.8) {
+        const owned = this.ownedHouseIds.has(h.def.id);
+        this.nearbyPrompt = owned
+          ? {
+              kind: 'enter_house',
+              id: h.def.id,
+              title: h.def.name,
+              subtitle: `${h.def.district} · Your Home`,
+              actionLabel: '[B] Enter Home',
+            }
+          : {
+              kind: 'house_for_sale',
+              id: h.def.id,
+              title: `${h.def.name} · ₽ ${h.def.price.toLocaleString()}`,
+              subtitle: `${h.def.district} · Lumiose Real Estate`,
+              actionLabel: '[B] Inspect / Buy',
+            };
+        return;
+      }
+    }
+
     if (this.lockedWild && !this.lockedWild.engaged && !this.lockedWild.isGymPokemon) {
       if (this.playerPos.distanceTo(this.lockedWild.pos) < 28) {
         this.nearbyPrompt = {
@@ -2499,22 +3342,25 @@ export class PrismWorldEngine {
 
     let bestWild: WildEntity | null = null;
     let bestWildScore = 0.9;
-    for (const w of this.wilds) {
-      if (w.state === 'ko' || w.state === 'capturing') continue;
-      _v1.copy(w.pos).add(new THREE.Vector3(0, 0.9, 0)).sub(this.camera.position);
-      const dist = _v1.length();
-      if (dist > 44) continue;
-      _v1.divideScalar(dist);
-      const dot = _v1.dot(_rayDir);
-      if (dot > bestWildScore) {
-        bestWildScore = dot;
-        bestWild = w;
+    if (this.locationMode === 'overworld' || this.locationMode === 'gym') {
+      for (const w of this.wilds) {
+        if (w.state === 'ko' || w.state === 'capturing') continue;
+        if (this.locationMode === 'gym' ? !w.isGymPokemon : w.isGymPokemon) continue;
+        _v1.copy(w.pos).add(new THREE.Vector3(0, 0.9, 0)).sub(this.camera.position);
+        const dist = _v1.length();
+        if (dist > 44) continue;
+        _v1.divideScalar(dist);
+        const dot = _v1.dot(_rayDir);
+        if (dot > bestWildScore) {
+          bestWildScore = dot;
+          bestWild = w;
+        }
       }
     }
 
     let bestProp: DestructibleEntity | null = null;
     let bestPropScore = 0.92;
-    if (!bestWild) {
+    if (!bestWild && this.locationMode === 'overworld') {
       for (const p of this.destructibles) {
         if (!p.alive) continue;
         _v1.copy(p.pos).add(new THREE.Vector3(0, 0.85, 0)).sub(this.camera.position);
@@ -2574,11 +3420,11 @@ export class PrismWorldEngine {
   private stepSimulation(dt: number): void {
     if (this.phase === 'title') {
       const t = performance.now() * 0.00022;
-      const camX = Math.sin(t) * 44;
-      const camZ = Math.cos(t) * 44 + 4;
+      const camX = Math.sin(t) * 60;
+      const camZ = Math.cos(t) * 60 - 8;
       const groundY = groundHeightAt(camX, camZ);
-      this.camera.position.set(camX, groundY + 15.5, camZ);
-      this.camera.lookAt(0, groundHeightAt(0, -12) + 12.5, -12);
+      this.camera.position.set(camX, groundY + 27.5, camZ);
+      this.camera.lookAt(0, groundHeightAt(0, -12) + 10.5, -12);
       this.weatherSystem.update(dt, this.camera.position, this.scene, this.sunLight, this.hemiLight);
       this.animateAmbientActors(dt);
       return;
@@ -2595,21 +3441,23 @@ export class PrismWorldEngine {
       return;
     }
 
-    this.weatherTimer -= dt;
-    if (this.weatherTimer <= 0) {
-      this.cycleWeather();
+    if (this.locationMode === 'overworld') {
+      this.weatherTimer -= dt;
+      if (this.weatherTimer <= 0) {
+        this.cycleWeather();
+      }
+      this.weatherSystem.update(
+        dt,
+        this.playerPos,
+        this.scene,
+        this.sunLight,
+        this.hemiLight,
+        () => {
+          soundEngine.playThunder();
+          this.trauma = Math.min(1, this.trauma + 0.2);
+        },
+      );
     }
-    this.weatherSystem.update(
-      dt,
-      this.playerPos,
-      this.scene,
-      this.sunLight,
-      this.hemiLight,
-      () => {
-        soundEngine.playThunder();
-        this.trauma = Math.min(1, this.trauma + 0.2);
-      },
-    );
 
     if (this.vsBannerTimer > 0) {
       this.vsBannerTimer = Math.max(0, this.vsBannerTimer - dt);
@@ -2647,8 +3495,8 @@ export class PrismWorldEngine {
     this.guardTimer = Math.max(0, this.guardTimer - dt);
     this.throwAnimTimer = Math.max(0, this.throwAnimTimer - dt);
 
-    // Pause character movement while conversing with Nurse Joy
-    if (this.nurseJoyCenterName) {
+    // Pause character movement while conversing with Nurse Joy or inspecting a House
+    if (this.nurseJoyCenterName || this.houseModalTarget) {
       this.animateAmbientActors(dt);
       return;
     }
@@ -2694,18 +3542,57 @@ export class PrismWorldEngine {
     this.playerPos.z += this.playerVel.z * dt;
     this.playerPos.y += this.playerVel.y * dt;
 
-    this.resolveBuildingCollision(this.playerPos, 1.0);
-    const clamped = clampPlayableXZ(this.playerPos.x, this.playerPos.z);
-    this.playerPos.x = clamped.x;
-    this.playerPos.z = clamped.z;
+    if (this.locationMode === 'overworld') {
+      this.resolveBuildingCollision(this.playerPos, 1.0);
+      const clamped = clampPlayableXZ(this.playerPos.x, this.playerPos.z);
+      this.playerPos.x = clamped.x;
+      this.playerPos.z = clamped.z;
+    } else if (this.locationMode === 'pokecenter') {
+      this.playerPos.x = THREE.MathUtils.clamp(this.playerPos.x, -10.8, 10.8);
+      this.playerPos.z = THREE.MathUtils.clamp(this.playerPos.z, -3.9, 8.2);
+      if (this.interiorStarterShowcase?.visible) {
+        // Keep trainer outside the 3D starter showcase table footprint
+        const dx = this.playerPos.x;
+        const dz = this.playerPos.z - -0.95;
+        if (Math.abs(dx) < 3.25 && Math.abs(dz) < 1.2) {
+          if (1.2 - Math.abs(dz) < 3.25 - Math.abs(dx)) {
+            this.playerPos.z = -0.95 + (dz >= 0 ? 1.2 : -1.2);
+          } else {
+            this.playerPos.x = dx >= 0 ? 3.25 : -3.25;
+          }
+        }
+      }
+    } else if (this.locationMode === 'gym') {
+      this.playerPos.x = THREE.MathUtils.clamp(this.playerPos.x, -14.8, 14.8);
+      this.playerPos.z = THREE.MathUtils.clamp(this.playerPos.z, -11.8, 12.2);
+    } else {
+      this.playerPos.x = THREE.MathUtils.clamp(this.playerPos.x, -8.8, 8.8);
+      this.playerPos.z = THREE.MathUtils.clamp(this.playerPos.z, -6.8, 7.2);
+    }
 
-    const floorY = groundHeightAt(this.playerPos.x, this.playerPos.z);
+    const floorY = this.groundAtCurrentMode(this.playerPos.x, this.playerPos.z);
     if (this.playerPos.y <= floorY) {
       this.playerPos.y = floorY;
       this.playerVel.y = 0;
       this.onGround = true;
     } else {
       this.onGround = false;
+    }
+
+    // Auto-exit when walking directly onto indoor exit doorway threshold
+    if (
+      (this.locationMode === 'pokecenter' && this.playerPos.z >= 7.75 && Math.abs(this.playerPos.x) < 2.0) ||
+      (this.locationMode === 'gym' && !this.activeGymId && this.playerPos.z >= 11.7 && Math.abs(this.playerPos.x) < 2.0) ||
+      (this.locationMode === 'house' && this.playerPos.z >= 6.75 && Math.abs(this.playerPos.x) < 1.9)
+    ) {
+      if (this.locationMode === 'pokecenter' && !this.starterChosen) {
+        this.playerPos.z = 7.2;
+        this.pushEvent('Choose your starter Pokémon at the Center pedestal first!', 'quest');
+        this.openStarterModal();
+      } else {
+        this.exitInterior();
+        return;
+      }
     }
 
     const horizSpeed = Math.hypot(this.playerVel.x, this.playerVel.z);
@@ -2722,7 +3609,6 @@ export class PrismWorldEngine {
       while (diff < -Math.PI) diff += Math.PI * 2;
       this.trainerYaw += diff * (1 - Math.exp(-12 * dt));
     } else {
-      // Face camera forward when idle
       const aimYaw = this.yaw + Math.PI;
       let diff = aimYaw - this.trainerYaw;
       while (diff > Math.PI) diff -= Math.PI * 2;
@@ -2740,24 +3626,45 @@ export class PrismWorldEngine {
       this.throwAnimTimer > 0 ? -1.4 : stride * 0.7;
 
     // Third-Person Over-the-Shoulder Camera
-    const camDist = 5.4;
+    const camDist = this.locationMode === 'overworld' ? 5.4 : 4.2;
     const shoulderOffset = 0.72;
     const lookSinY = Math.sin(this.yaw);
     const lookCosY = Math.cos(this.yaw);
     const pitchCos = Math.cos(this.pitch);
     const pitchSin = Math.sin(this.pitch);
 
-    const camX =
+    let camX =
       this.playerPos.x +
       lookSinY * camDist * pitchCos +
       lookCosY * shoulderOffset;
-    const camZ =
+    let camZ =
       this.playerPos.z +
       lookCosY * camDist * pitchCos -
       lookSinY * shoulderOffset;
     const rawCamY = this.playerPos.y + 2.2 - pitchSin * camDist * 0.78;
-    const camGround = groundHeightAt(camX, camZ);
-    const camY = Math.max(camGround + 0.9, rawCamY);
+    const camGround = this.groundAtCurrentMode(camX, camZ);
+    let camY = Math.max(camGround + 0.9, rawCamY);
+
+    if (this.locationMode === 'overworld') {
+      _v2.set(camX, camY, camZ);
+      this.resolveBuildingCollision(_v2, 0.85);
+      camX = _v2.x;
+      camZ = _v2.z;
+      const camGroundAfter = this.groundAtCurrentMode(camX, camZ);
+      camY = Math.max(camGroundAfter + 0.9, camY);
+    } else if (this.locationMode === 'pokecenter') {
+      camX = THREE.MathUtils.clamp(camX, -11.0, 11.0);
+      camZ = THREE.MathUtils.clamp(camZ, -8.0, 8.2);
+      camY = Math.min(5.8, camY);
+    } else if (this.locationMode === 'gym') {
+      camX = THREE.MathUtils.clamp(camX, -15.0, 15.0);
+      camZ = THREE.MathUtils.clamp(camZ, -12.0, 12.2);
+      camY = Math.min(8.2, camY);
+    } else if (this.locationMode === 'house') {
+      camX = THREE.MathUtils.clamp(camX, -9.1, 9.1);
+      camZ = THREE.MathUtils.clamp(camZ, -7.1, 7.2);
+      camY = Math.min(5.6, camY);
+    }
 
     const shakeAmt = this.trauma * this.trauma * 0.06;
     this.camera.position.set(camX, camY, camZ);
@@ -2771,7 +3678,9 @@ export class PrismWorldEngine {
 
     this.updatePartner(dt);
     this.updateWilds(dt);
-    this.updateDestructibles(dt);
+    if (this.locationMode === 'overworld') {
+      this.updateDestructibles(dt);
+    }
     this.updateProjectiles(dt);
     this.updateAoeAndBeams(dt);
     this.updatePokeballs(dt);
@@ -2785,9 +3694,58 @@ export class PrismWorldEngine {
     this.justPressed.clear();
   }
 
+  private applyRigAnimation(
+    rig: PokemonAnimRig,
+    bodyGroup: THREE.Group,
+    baseScale: number,
+    pose: ReturnType<typeof computeCompanionLimbPose>,
+    attackAnim = 0,
+  ): void {
+    const atkScale = 1 + attackAnim * 0.55;
+    bodyGroup.position.y = pose.bodyOffsetY;
+    bodyGroup.rotation.set(pose.bodyPitch, pose.bodyYawOffset, pose.bodyRoll);
+    bodyGroup.scale.set(
+      baseScale * atkScale,
+      baseScale * (1 - attackAnim * 0.18),
+      baseScale * atkScale,
+    );
+
+    if (rig.headGroup) {
+      rig.headGroup.rotation.y = pose.headYaw;
+      rig.headGroup.rotation.x = pose.headPitch;
+    }
+    if (rig.leftLeg) rig.leftLeg.rotation.x = pose.leftLegX;
+    if (rig.rightLeg) rig.rightLeg.rotation.x = pose.rightLegX;
+    if (rig.frontLeftLeg) rig.frontLeftLeg.rotation.x = pose.frontLeftLegX;
+    if (rig.frontRightLeg) rig.frontRightLeg.rotation.x = pose.frontRightLegX;
+    if (rig.backLeftLeg) rig.backLeftLeg.rotation.x = pose.backLeftLegX;
+    if (rig.backRightLeg) rig.backRightLeg.rotation.x = pose.backRightLegX;
+    if (rig.leftArm) rig.leftArm.rotation.x = pose.leftArmX;
+    if (rig.rightArm) rig.rightArm.rotation.x = pose.rightArmX;
+    if (rig.leftWing) rig.leftWing.rotation.z = pose.leftWingFlap;
+    if (rig.rightWing) rig.rightWing.rotation.z = pose.rightWingFlap;
+    if (rig.tail) {
+      rig.tail.rotation.y = pose.tailYaw;
+      rig.tail.rotation.x = pose.tailPitch;
+    }
+  }
+
   private updatePartner(dt: number): void {
     const active = this.party[this.activePartyIndex];
     if (!this.partnerMesh || !active) return;
+
+    const sp = getSpeciesById(active.speciesId);
+    const gait = getCompanionGaitStyle(sp.id, sp.silhouette);
+    const timeSec = performance.now() * 0.001;
+    const playerSpeed = Math.hypot(this.playerVel.x, this.playerVel.z);
+    if (playerSpeed > 0.45) {
+      this.playerIdleTimer = 0;
+    } else {
+      this.playerIdleTimer += dt;
+    }
+
+    const followPlayerMotion = playerSpeed > 0.45 || this.playerIdleTimer < 0.85;
+    const offsetCfg = computeCompanionTargetOffset(gait, timeSec, followPlayerMotion);
 
     _forward.set(-Math.sin(this.yaw), 0, -Math.cos(this.yaw));
     _right.set(Math.cos(this.yaw), 0, -Math.sin(this.yaw));
@@ -2798,39 +3756,88 @@ export class PrismWorldEngine {
       this.partnerDashOffset.lerp(_v2.set(0, 0, 0), 1 - Math.exp(-8 * dt));
     }
 
+    const indoorScale = this.locationMode === 'overworld' ? 1 : 0.72;
     const targetPos = _v1
       .copy(this.playerPos)
-      .addScaledVector(_forward, 2.2)
-      .addScaledVector(_right, -1.7)
+      .addScaledVector(_forward, offsetCfg.forwardOffset * indoorScale)
+      .addScaledVector(_right, offsetCfg.rightOffset * indoorScale)
       .add(this.partnerDashOffset);
 
-    const followAlpha = 1 - Math.exp((this.partnerDashTimer > 0 ? -16 : -6.5) * dt);
+    if (this.locationMode === 'pokecenter') {
+      targetPos.x = THREE.MathUtils.clamp(targetPos.x, -9.4, 9.4);
+      targetPos.z = THREE.MathUtils.clamp(targetPos.z, -2.8, 7.0);
+    } else if (this.locationMode === 'gym') {
+      targetPos.x = THREE.MathUtils.clamp(targetPos.x, -13.2, 13.2);
+      targetPos.z = THREE.MathUtils.clamp(targetPos.z, -10.2, 10.6);
+    } else if (this.locationMode === 'house') {
+      targetPos.x = THREE.MathUtils.clamp(targetPos.x, -7.4, 7.4);
+      targetPos.z = THREE.MathUtils.clamp(targetPos.z, -5.4, 5.8);
+    }
+
+    const prevX = this.partnerPos.x;
+    const prevZ = this.partnerPos.z;
+    const followRate = this.partnerDashTimer > 0 ? 16 : offsetCfg.followResponsiveness;
+    const followAlpha = 1 - Math.exp(-followRate * dt);
     this.partnerPos.x = THREE.MathUtils.lerp(this.partnerPos.x, targetPos.x, followAlpha);
     this.partnerPos.z = THREE.MathUtils.lerp(this.partnerPos.z, targetPos.z, followAlpha);
-    this.resolveBuildingCollision(this.partnerPos, 0.85);
-    const groundY = groundHeightAt(this.partnerPos.x, this.partnerPos.z);
+    if (this.locationMode === 'overworld') {
+      this.resolveBuildingCollision(this.partnerPos, 0.85);
+    } else if (this.locationMode === 'pokecenter') {
+      this.partnerPos.x = THREE.MathUtils.clamp(this.partnerPos.x, -9.6, 9.6);
+      this.partnerPos.z = THREE.MathUtils.clamp(this.partnerPos.z, -3.0, 7.2);
+    } else if (this.locationMode === 'gym') {
+      this.partnerPos.x = THREE.MathUtils.clamp(this.partnerPos.x, -13.5, 13.5);
+      this.partnerPos.z = THREE.MathUtils.clamp(this.partnerPos.z, -10.5, 10.8);
+    } else {
+      this.partnerPos.x = THREE.MathUtils.clamp(this.partnerPos.x, -7.6, 7.6);
+      this.partnerPos.z = THREE.MathUtils.clamp(this.partnerPos.z, -5.6, 6.0);
+    }
+
+    const groundY = this.groundAtCurrentMode(this.partnerPos.x, this.partnerPos.z);
     this.partnerPos.y = THREE.MathUtils.lerp(this.partnerPos.y, groundY, 1 - Math.exp(-10 * dt));
 
+    const vx = (this.partnerPos.x - prevX) / Math.max(0.001, dt);
+    const vz = (this.partnerPos.z - prevZ) / Math.max(0.001, dt);
+    const partnerSpeed = Math.hypot(vx, vz);
+    this.partnerWalkDist += partnerSpeed * dt;
+
+    let yawDiff = 0;
     if (this.partnerAttackAnim > 0) {
       this.partnerAttackAnim = Math.max(0, this.partnerAttackAnim - dt);
     } else {
-      this.partnerYaw = THREE.MathUtils.lerp(this.partnerYaw, this.yaw + Math.PI, 1 - Math.exp(-6 * dt));
+      const desiredYaw =
+        partnerSpeed > 0.48
+          ? Math.atan2(vx, vz)
+          : this.yaw + Math.PI + Math.sin(timeSec * 0.9) * 0.22;
+      yawDiff = desiredYaw - this.partnerYaw;
+      while (yawDiff > Math.PI) yawDiff -= Math.PI * 2;
+      while (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
+      this.partnerYaw += yawDiff * (1 - Math.exp(-8.5 * dt));
     }
+
+    const desiredBank = THREE.MathUtils.clamp(-yawDiff * offsetCfg.bankFactor, -0.34, 0.34);
+    this.partnerBank = THREE.MathUtils.lerp(this.partnerBank, desiredBank, 1 - Math.exp(-9 * dt));
 
     this.partnerMesh.root.position.copy(this.partnerPos);
     this.partnerMesh.root.rotation.y = this.partnerYaw;
 
-    const t = performance.now() * 0.005;
     const megaMult = this.isMegaActive ? 1.22 : 1.0;
-    const atkScale = 1 + this.partnerAttackAnim * 0.55;
-    this.partnerMesh.bodyGroup.position.y = Math.abs(Math.sin(t)) * 0.08;
-    const sp = getSpeciesById(active.speciesId);
-    this.partnerMesh.bodyGroup.scale.set(
-      sp.scale * megaMult * atkScale,
-      sp.scale * megaMult * (1 - this.partnerAttackAnim * 0.18),
-      sp.scale * megaMult * atkScale,
+    const pose = computeCompanionLimbPose(
+      gait,
+      timeSec,
+      this.partnerWalkDist,
+      partnerSpeed,
+      this.partnerBank,
+    );
+    this.applyRigAnimation(
+      this.partnerMesh.rig,
+      this.partnerMesh.bodyGroup,
+      sp.scale * megaMult,
+      pose,
+      this.partnerAttackAnim,
     );
 
+    const t = timeSec * 5;
     if (this.partnerMegaRing && this.isMegaActive) {
       this.partnerMegaRing.rotation.z += dt * 3.2;
       const pulse = 1 + Math.sin(t * 2) * 0.08;
@@ -2852,10 +3859,16 @@ export class PrismWorldEngine {
   }
 
   private updateWilds(dt: number): void {
+    if (this.locationMode === 'pokecenter' || this.locationMode === 'house') {
+      this.alertLevel = 'none';
+      return;
+    }
+
     let activeAttackers = 0;
     let anyCombat = Boolean(this.activeGymId);
     let anySpotted = false;
     for (const w of this.wilds) {
+      if (this.locationMode === 'gym' ? !w.isGymPokemon : w.isGymPokemon) continue;
       if (w.engaged && (w.state === 'windup' || w.state === 'lunge')) activeAttackers++;
       if (w.engaged && w.state !== 'ko') anyCombat = true;
       else if (w.state !== 'ko' && w.pos.distanceTo(this.playerPos) < 15) anySpotted = true;
@@ -2864,6 +3877,7 @@ export class PrismWorldEngine {
 
     for (let i = this.wilds.length - 1; i >= 0; i--) {
       const w = this.wilds[i];
+      if (this.locationMode === 'gym' ? !w.isGymPokemon : w.isGymPokemon) continue;
 
       if (w.hitFlashTimer > 0) {
         w.hitFlashTimer = Math.max(0, w.hitFlashTimer - dt);
@@ -2886,7 +3900,7 @@ export class PrismWorldEngine {
         w.bodyGroup.scale.setScalar(w.species.scale * (w.isAlpha || w.isGymPokemon ? 1.38 : 1) * p);
         if (w.stateTimer <= 0) {
           const wasGym = w.isGymPokemon;
-          this.scene.remove(w.root);
+          w.root.parent?.remove(w.root);
           this.wilds.splice(i, 1);
           if (!wasGym) {
             const nextSp = POKEMON_SPECIES[Math.floor(Math.random() * POKEMON_SPECIES.length)];
@@ -3035,16 +4049,33 @@ export class PrismWorldEngine {
 
       w.pos.x += w.vel.x * dt;
       w.pos.z += w.vel.z * dt;
-      this.resolveBuildingCollision(w.pos, 0.9 * w.species.scale);
-      const cl = clampPlayableXZ(w.pos.x, w.pos.z);
-      w.pos.x = cl.x;
-      w.pos.z = cl.z;
-      w.pos.y = groundHeightAt(w.pos.x, w.pos.z);
+      if (this.locationMode === 'gym') {
+        w.pos.x = THREE.MathUtils.clamp(w.pos.x, -13.5, 13.5);
+        w.pos.z = THREE.MathUtils.clamp(w.pos.z, -10.5, 10.5);
+        w.pos.y = 0;
+      } else {
+        this.resolveBuildingCollision(w.pos, 0.9 * w.species.scale);
+        const cl = clampPlayableXZ(w.pos.x, w.pos.z);
+        w.pos.x = cl.x;
+        w.pos.z = cl.z;
+        w.pos.y = groundHeightAt(w.pos.x, w.pos.z);
+      }
 
+      const wildSpeed = Math.hypot(w.vel.x, w.vel.z);
+      w.walkDist += wildSpeed * dt;
       w.root.position.copy(w.pos);
       w.root.rotation.y = w.yaw;
       if (w.state === 'roam') {
-        w.bodyGroup.position.y = Math.abs(Math.sin(performance.now() * 0.004 + i)) * 0.08;
+        const wGait = getCompanionGaitStyle(w.species.id, w.species.silhouette);
+        const wScale = w.species.scale * (w.isAlpha || w.isGymPokemon ? 1.38 : 1.0);
+        const wPose = computeCompanionLimbPose(
+          wGait,
+          performance.now() * 0.001 + i * 0.7,
+          w.walkDist,
+          wildSpeed,
+          0,
+        );
+        this.applyRigAnimation(w.rig, w.bodyGroup, wScale, wPose, 0);
       }
     }
   }
@@ -3148,21 +4179,24 @@ export class PrismWorldEngine {
       proj.mesh.position.copy(proj.pos);
 
       let hit = false;
-      const groundY = groundHeightAt(proj.pos.x, proj.pos.z);
+      const groundY = this.groundAtCurrentMode(proj.pos.x, proj.pos.z);
       if (proj.pos.y <= groundY + 0.15) hit = true;
 
-      for (const prop of this.destructibles) {
-        if (!prop.alive) continue;
-        if (proj.pos.distanceTo(prop.pos) < 1.65 + proj.radius) {
-          this.damageDestructible(prop, proj.propDamage);
-          hit = true;
-          break;
+      if (this.locationMode === 'overworld') {
+        for (const prop of this.destructibles) {
+          if (!prop.alive) continue;
+          if (proj.pos.distanceTo(prop.pos) < 1.65 + proj.radius) {
+            this.damageDestructible(prop, proj.propDamage);
+            hit = true;
+            break;
+          }
         }
       }
 
       if (!hit && proj.fromPartner && active && activeSp) {
         for (const w of this.wilds) {
           if (w.state === 'ko' || w.state === 'capturing') continue;
+          if (this.locationMode === 'gym' ? !w.isGymPokemon : this.locationMode === 'overworld' ? w.isGymPokemon : true) continue;
           if (proj.pos.distanceTo(w.pos) < 1.5 * w.species.scale + proj.radius) {
             this.engageWildPokemon(w);
             const res = calculateCombatDamage({
@@ -3269,6 +4303,7 @@ export class PrismWorldEngine {
 
         for (const w of this.wilds) {
           if (w.state === 'ko' || w.state === 'capturing') continue;
+          if (this.locationMode === 'gym' ? !w.isGymPokemon : this.locationMode === 'overworld' ? w.isGymPokemon : true) continue;
           const hitRadius = 1.45 * w.species.scale * (w.isAlpha || w.isGymPokemon ? 1.3 : 1);
           _v1.copy(w.pos).add(new THREE.Vector3(0, 0.9, 0));
           if (ball.pos.distanceTo(_v1) < hitRadius) {
@@ -3283,7 +4318,7 @@ export class PrismWorldEngine {
             w.state = 'capturing';
             ball.phase = 'wobble';
             ball.targetWild = w;
-            ball.pos.set(w.pos.x, groundHeightAt(w.pos.x, w.pos.z) + 0.2, w.pos.z);
+            ball.pos.set(w.pos.x, this.groundAtCurrentMode(w.pos.x, w.pos.z) + 0.2, w.pos.z);
             ball.mesh.position.copy(ball.pos);
             ball.mesh.rotation.set(0, this.yaw, 0);
             ball.wobbleTimer = 0.45;
@@ -3304,7 +4339,7 @@ export class PrismWorldEngine {
           }
         }
 
-        const gy = groundHeightAt(ball.pos.x, ball.pos.z);
+        const gy = this.groundAtCurrentMode(ball.pos.x, ball.pos.z);
         if (ball.phase === 'flight' && ball.pos.y <= gy + 0.15) {
           ball.active = false;
           ball.mesh.visible = false;
@@ -3328,11 +4363,13 @@ export class PrismWorldEngine {
                 target.level,
                 this.weatherSystem.currentWeather,
               );
+              const catchMoney = target.isAlpha ? 600 : 150 + target.level * 15;
+              this.pokedollars += catchMoney;
               if (this.party.length < 6) {
                 this.party.push(caughtMon);
-                this.pushEvent(`Caught ${target.species.name} (Lv.${target.level}) -> Party!`, 'capture');
+                this.pushEvent(`Caught ${target.species.name} (+₽${catchMoney}) -> Party!`, 'capture');
               } else {
-                this.pushEvent(`Caught ${target.species.name} -> Pokédex!`, 'capture');
+                this.pushEvent(`Caught ${target.species.name} (+₽${catchMoney}) -> Pokédex!`, 'capture');
               }
               this.grantPartnerXp(target.level * 18);
               this.addZaPoints(target.isAlpha ? 300 : 80);
@@ -3340,7 +4377,7 @@ export class PrismWorldEngine {
 
               const idx = this.wilds.indexOf(target);
               if (idx >= 0) this.wilds.splice(idx, 1);
-              this.scene.remove(target.root);
+              target.root.parent?.remove(target.root);
 
               if (target.isAlpha) {
                 this.stats.alphaDefeated = true;
@@ -3387,7 +4424,7 @@ export class PrismWorldEngine {
       }
       p.vel.y -= 18 * dt;
       p.pos.addScaledVector(p.vel, dt);
-      const gy = groundHeightAt(p.pos.x, p.pos.z) + 0.12;
+      const gy = this.groundAtCurrentMode(p.pos.x, p.pos.z) + 0.12;
       if (p.pos.y < gy) {
         p.pos.y = gy;
         p.vel.y *= -0.45;
@@ -3426,6 +4463,21 @@ export class PrismWorldEngine {
     for (const g of this.gymInstances) {
       g.battleRing.rotation.z -= dt * 0.4;
     }
+    if (this.interiorHealPadRing) {
+      this.interiorHealPadRing.rotation.z += dt * 0.9;
+    }
+    if (this.interiorGymBattleRing) {
+      this.interiorGymBattleRing.rotation.z -= dt * 0.35;
+    }
+    if (this.interiorStarterShowcase?.visible) {
+      STARTER_IDS.forEach((id, idx) => {
+        const obj = this.interiorStarterShowcase?.getObjectByName(`showcase_${id}`);
+        if (obj) {
+          obj.position.y = 0.73 + Math.abs(Math.sin(t * 1.4 + idx * 1.1)) * 0.08;
+          obj.rotation.y = Math.sin(t * 0.75 + idx) * 0.25;
+        }
+      });
+    }
   }
 
   private emitHudSnapshot(): void {
@@ -3455,12 +4507,59 @@ export class PrismWorldEngine {
       activeBattleStage: this.gymStages.get(g.id) ?? -1,
     }));
 
+    const houses: HouseStatus[] = LUMIOSE_HOUSES.map((h) => ({
+      id: h.id,
+      name: h.name,
+      district: h.district,
+      price: h.price,
+      owned: this.ownedHouseIds.has(h.id),
+      position: { x: h.position.x, z: h.position.z },
+    }));
+
+    const cityCoord =
+      this.locationMode === 'overworld'
+        ? { x: this.playerPos.x, z: this.playerPos.z }
+        : { x: this.exteriorReturnPos.x, z: this.exteriorReturnPos.z };
+    const cityYaw = this.locationMode === 'overworld' ? this.yaw : this.exteriorReturnYaw;
+
+    const nearestCenter: NearestLandmarkInfo | null =
+      this.locationMode === 'pokecenter' && this.activeInteriorId
+        ? {
+            id: this.activeInteriorId,
+            name: this.activeInteriorName,
+            distance: 0,
+            bearing: 'HERE',
+          }
+        : computeNearestDestination(cityCoord, LUMIOSE_POKE_CENTERS);
+    const unclearedGyms = LUMIOSE_GYMS.filter((g) => !this.clearedGyms.has(g.id));
+    const gymCandidates = (unclearedGyms.length > 0 ? unclearedGyms : LUMIOSE_GYMS).map((g) => ({
+      id: g.id,
+      name: g.name,
+      x: g.position.x,
+      z: g.position.z,
+    }));
+    const nearestGym: NearestLandmarkInfo | null =
+      this.locationMode === 'gym' && this.activeInteriorId
+        ? {
+            id: this.activeInteriorId,
+            name: this.activeInteriorName,
+            distance: 0,
+            bearing: 'HERE',
+          }
+        : computeNearestDestination(cityCoord, gymCandidates);
+
     this.onHudUpdate({
       phase: this.phase,
+      starterChosen: this.starterChosen,
+      starterModalOpen: this.starterModalOpen,
+      locationMode: this.locationMode,
+      locationName: this.locationMode === 'overworld' ? 'Lumiose City' : this.activeInteriorName,
       weather: this.weatherSystem.currentWeather,
       weatherTimer: Math.ceil(this.weatherTimer),
-      biome: biomeAt(this.playerPos.x, this.playerPos.z),
-      playerPos: { x: this.playerPos.x, z: this.playerPos.z, yaw: this.yaw },
+      biome: this.locationMode === 'overworld' ? biomeAt(this.playerPos.x, this.playerPos.z) : 'centrico_plaza',
+      playerPos: { x: cityCoord.x, z: cityCoord.z, yaw: cityYaw },
+      nearestCenter,
+      nearestGym,
       pointerLocked: this.pointerLocked,
       party: this.party.map((p) => ({ ...p })),
       activePartyIndex: this.activePartyIndex,
@@ -3476,6 +4575,7 @@ export class PrismWorldEngine {
       selectedBall: this.selectedBall,
       balls: { ...this.balls },
       berries: this.berries,
+      pokedollars: this.pokedollars,
       pokedexCaught: Array.from(this.pokedexCaught),
       zaRank: this.zaRank,
       zaPoints: this.zaPoints,
@@ -3484,9 +4584,11 @@ export class PrismWorldEngine {
       badges: Array.from(this.badges),
       quests: this.quests.map((q) => ({ ...q })),
       gyms,
+      houses,
       activeGymId: this.activeGymId,
       nearbyPrompt: this.nearbyPrompt ? { ...this.nearbyPrompt } : null,
       nurseJoyCenterName: this.nurseJoyCenterName,
+      houseModalTarget: this.houseModalTarget ? { ...this.houseModalTarget } : null,
       vsBanner: this.vsBanner ? { ...this.vsBanner } : null,
       stats: { ...this.stats },
       target: this.currentTarget,

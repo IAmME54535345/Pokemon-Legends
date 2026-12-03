@@ -165,6 +165,11 @@ export class DynamicWeatherSystem {
     this.currentWeather = w;
   }
 
+  public setIndoor(indoor: boolean): void {
+    this.skyDome.mesh.visible = !indoor;
+    this.particles.visible = !indoor;
+  }
+
   public update(
     dt: number,
     playerPos: THREE.Vector3,
@@ -173,6 +178,7 @@ export class DynamicWeatherSystem {
     hemiLight: THREE.HemisphereLight,
     onThunder?: () => void,
   ): void {
+    if (!this.particles.visible) return;
     const pal = WEATHER_PALETTES[this.currentWeather];
     const blend = 1 - Math.exp(-1.6 * dt);
 

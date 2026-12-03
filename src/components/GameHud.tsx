@@ -10,11 +10,21 @@ import {
   ScrollText,
   HeartPulse,
   ArrowUpDown,
+  Home,
+  Coins,
+  LogOut,
+  MapPin,
 } from 'lucide-react';
 import { BALL_LABELS, WEATHER_LABELS } from '../game/combatMath';
 import { POKEMON_SPECIES, TYPE_COLORS, WEATHER_TYPE_BOOSTS, getSpeciesById } from '../game/pokemonData';
 import { LUMIOSE_GYMS, LUMIOSE_POKE_CENTERS } from '../game/quests';
-import { BIOME_LABELS, LANDMARK_SHRINE, LUMIOSE_WILD_ZONES, PLAYABLE_RADIUS } from '../game/terrain';
+import {
+  BIOME_LABELS,
+  LANDMARK_SHRINE,
+  LUMIOSE_WILD_ZONES,
+  PLAYABLE_RADIUS,
+  compassBearing,
+} from '../game/terrain';
 import type { BallType, HudSnapshot, MoveDef } from '../game/types';
 import { PokeballIcon, WeatherIcon } from './Icons';
 
@@ -22,7 +32,9 @@ interface GameHudProps {
   hud: HudSnapshot;
   muted: boolean;
   dexOpen: boolean;
+  mapOpen: boolean;
   onToggleDex: () => void;
+  onToggleMap: () => void;
   onToggleMute: () => void;
   onPause: () => void;
   onCycleWeather: () => void;
@@ -120,7 +132,9 @@ export function GameHud({
   hud,
   muted,
   dexOpen,
+  mapOpen,
   onToggleDex,
+  onToggleMap,
   onToggleMute,
   onPause,
   onCycleWeather,
@@ -134,7 +148,7 @@ export function GameHud({
   onUseBerry,
   onInteract,
 }: GameHudProps) {
-  const [drawerTab, setDrawerTab] = useState<'quests' | 'gyms' | 'dex'>('quests');
+  const [drawerTab, setDrawerTab] = useState<'quests' | 'gyms' | 'houses' | 'dex'>('quests');
   const [genFilter, setGenFilter] = useState<number | 'all'>('all');
   const activePartner = hud.party[hud.activePartyIndex];
   const activeSp = activePartner ? getSpeciesById(activePartner.speciesId) : null;
@@ -149,6 +163,7 @@ export function GameHud({
   const megaReady = !hud.isMegaActive && hud.megaCharge >= 100;
   const activeQuests = hud.quests.filter((q) => !q.completed).slice(0, 2);
   const completedQuestCount = hud.quests.filter((q) => q.completed).length;
+  const ownedHousesCount = hud.houses.filter((h) => h.owned).length;
 
   const ticketPrev = Math.max(0, hud.zaNextRankThreshold - 110);
   const ticketSpan = Math.max(110, hud.zaNextRankThreshold - ticketPrev);
@@ -167,18 +182,29 @@ export function GameHud({
       <div className="flex items-start justify-between p-4 gap-4">
         {/* Top-Left: Legends Z-A Circular Minimap + Compact Active Quest Button */}
         <div className="flex flex-col items-start gap-2">
-          <div className="relative flex flex-col items-center">
+          <button
+            type="button"
+            tabIndex={-1}
+            aria-label="Open Lumiose City Map (N)"
+            title="Open Full Lumiose City Map [N]"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onToggleMap();
+            }}
+            className="group relative flex flex-col items-center pointer-events-auto cursor-pointer focus:outline-none"
+          >
             <span className="px-1.5 py-0.2 rounded bg-[#0b1220] border border-white/25 text-[10px] font-bold text-white leading-tight -mb-2 z-10">
               N
             </span>
-            <div className="rounded-full p-1 bg-[#0b1220]/90 border-2 border-white/30 shadow-xl">
+            <div className="rounded-full p-1 bg-[#0b1220]/90 border-2 border-white/30 group-hover:border-sky-400 transition-colors shadow-xl">
               <svg width="118" height="118" viewBox="-115 -115 230 230" aria-label="Lumiose City Minimap">
                 <circle cx="0" cy="0" r="110" fill="#182132" />
                 {/* Urban District Blocks & Streets */}
-                <circle cx="0" cy="-8" r="56" fill="none" stroke="rgba(226,232,240,0.22)" strokeWidth="7" />
-                <circle cx="0" cy="-8" r="95" fill="none" stroke="rgba(226,232,240,0.14)" strokeWidth="5" />
-                <line x1="-108" y1="-10" x2="108" y2="-10" stroke="rgba(226,232,240,0.26)" strokeWidth="8" />
-                <line x1="0" y1="-108" x2="0" y2="108" stroke="rgba(226,232,240,0.26)" strokeWidth="8" />
+                <circle cx="0" cy="-2" r="34" fill="none" stroke="rgba(226,232,240,0.22)" strokeWidth="5" />
+                <circle cx="0" cy="-2" r="62" fill="none" stroke="rgba(226,232,240,0.16)" strokeWidth="5" />
+                <circle cx="0" cy="-2" r="92" fill="none" stroke="rgba(226,232,240,0.12)" strokeWidth="4" />
+                <line x1="-108" y1="-3" x2="108" y2="-3" stroke="rgba(226,232,240,0.24)" strokeWidth="6" />
+                <line x1="0" y1="-108" x2="0" y2="108" stroke="rgba(226,232,240,0.24)" strokeWidth="6" />
 
                 {/* 6 Emerald / Biome Wild Zones */}
                 {LUMIOSE_WILD_ZONES.map((wz) => {
@@ -191,8 +217,36 @@ export function GameHud({
                       r={wz.radius * scale}
                       fill="#22c55e38"
                       stroke="#4ade8099"
-                      strokeWidth="2"
+                      strokeWidth="1.5"
                     />
+                  );
+                })}
+
+                {/* Buyable / Owned Houses (H) */}
+                {hud.houses.map((house) => {
+                  const hx = (house.position.x * 100) / PLAYABLE_RADIUS;
+                  const hy = (house.position.z * 100) / PLAYABLE_RADIUS;
+                  return (
+                    <g key={house.id} transform={`translate(${hx}, ${hy})`}>
+                      <circle
+                        cx="0"
+                        cy="0"
+                        r="6.5"
+                        fill={house.owned ? '#065f46' : '#78350f'}
+                        stroke={house.owned ? '#34d399' : '#f59e0b'}
+                        strokeWidth="1.4"
+                      />
+                      <text
+                        x="0"
+                        y="2.7"
+                        textAnchor="middle"
+                        fill="#ffffff"
+                        fontSize="7.5"
+                        fontWeight="800"
+                      >
+                        H
+                      </text>
+                    </g>
                   );
                 })}
 
@@ -206,7 +260,7 @@ export function GameHud({
                       <circle
                         cx={gx}
                         cy={gy}
-                        r="13"
+                        r="10"
                         fill={status?.cleared ? '#22c55e22' : '#f43f5e36'}
                         stroke={status?.cleared ? '#34d399' : '#f43f5e'}
                         strokeWidth="1.5"
@@ -214,10 +268,10 @@ export function GameHud({
                       <circle
                         cx={gx}
                         cy={gy}
-                        r="4.5"
+                        r="4"
                         fill={status?.cleared ? '#34d399' : '#facc15'}
                         stroke="#0b1220"
-                        strokeWidth="1.5"
+                        strokeWidth="1.3"
                       />
                     </g>
                   );
@@ -225,20 +279,20 @@ export function GameHud({
 
                 {/* Prism Tower */}
                 <polygon
-                  points="0,-10 8,6 -8,6"
+                  points="0,-9 7,5 -7,5"
                   transform={`translate(${(LANDMARK_SHRINE.x * 100) / PLAYABLE_RADIUS}, ${(LANDMARK_SHRINE.z * 100) / PLAYABLE_RADIUS})`}
                   fill="#38bdf8"
                 />
 
-                {/* 3 Pokemon Centers (+) */}
+                {/* 4 Pokemon Centers (+) */}
                 {LUMIOSE_POKE_CENTERS.map((pc) => {
                   const cx = (pc.x * 100) / PLAYABLE_RADIUS;
                   const cy = (pc.z * 100) / PLAYABLE_RADIUS;
                   return (
                     <g key={pc.id} transform={`translate(${cx}, ${cy})`}>
-                      <circle cx="0" cy="0" r="8" fill="#0b1220" stroke="#f43f5e" strokeWidth="1.5" />
-                      <rect x="-4.5" y="-1.5" width="9" height="3" fill="#ffffff" rx="0.5" />
-                      <rect x="-1.5" y="-4.5" width="3" height="9" fill="#ffffff" rx="0.5" />
+                      <circle cx="0" cy="0" r="6.5" fill="#0b1220" stroke="#f43f5e" strokeWidth="1.4" />
+                      <rect x="-3.8" y="-1.2" width="7.6" height="2.4" fill="#ffffff" rx="0.5" />
+                      <rect x="-1.2" y="-3.8" width="2.4" height="7.6" fill="#ffffff" rx="0.5" />
                     </g>
                   );
                 })}
@@ -247,11 +301,54 @@ export function GameHud({
                 <g
                   transform={`translate(${(hud.playerPos.x * 100) / PLAYABLE_RADIUS}, ${(hud.playerPos.z * 100) / PLAYABLE_RADIUS}) rotate(${(-hud.playerPos.yaw * 180) / Math.PI})`}
                 >
-                  <polygon points="0,-11 7,8 0,4 -7,8" fill="#38bdf8" stroke="#ffffff" strokeWidth="1.8" />
+                  <polygon points="0,-10 6.5,7 0,3.5 -6.5,7" fill="#38bdf8" stroke="#ffffff" strokeWidth="1.6" />
                 </g>
               </svg>
             </div>
-          </div>
+            <span className="-mt-2 px-2 py-0.5 rounded bg-[#0b1220] border border-white/25 group-hover:border-sky-400 text-[10px] font-bold text-sky-300 leading-tight z-10 shadow">
+              [N] Map
+            </span>
+          </button>
+
+          {/* Nearest Pokémon Center & Gym Distance Readout */}
+          {(hud.nearestCenter || hud.nearestGym || hud.locationMode !== 'overworld') && (
+            <div className="bg-[#0b1220]/88 border border-white/15 rounded-lg px-2.5 py-1.5 w-[210px] shadow-md text-[11px]">
+              {hud.locationMode !== 'overworld' && (
+                <div className="flex items-center gap-1 text-[10px] font-bold text-cyan-300 truncate mb-1 pb-1 border-b border-white/10">
+                  <MapPin className="w-3 h-3 shrink-0" />
+                  <span className="truncate">Inside: {hud.locationName}</span>
+                </div>
+              )}
+              {hud.nearestCenter && (
+                <div
+                  className="flex items-center justify-between gap-2 text-slate-200"
+                  title={hud.nearestCenter.name}
+                >
+                  <span className="flex items-center gap-1 text-rose-300 font-semibold truncate">
+                    <HeartPulse className="w-3 h-3 shrink-0" />
+                    <span>Nearest Center</span>
+                  </span>
+                  <span className="font-mono-num text-white font-bold shrink-0">
+                    {hud.nearestCenter.distance}m {hud.nearestCenter.bearing}
+                  </span>
+                </div>
+              )}
+              {hud.nearestGym && (
+                <div
+                  className="mt-0.5 flex items-center justify-between gap-2 text-slate-200"
+                  title={hud.nearestGym.name}
+                >
+                  <span className="flex items-center gap-1 text-amber-300 font-semibold truncate">
+                    <Shield className="w-3 h-3 shrink-0" />
+                    <span>Nearest Gym</span>
+                  </span>
+                  <span className="font-mono-num text-white font-bold shrink-0">
+                    {hud.nearestGym.distance}m {hud.nearestGym.bearing}
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Compact Quests Summary Strip */}
           {activeQuests.length > 0 && (
@@ -329,7 +426,7 @@ export function GameHud({
             </span>
             <span className="text-slate-500 hidden sm:inline">·</span>
             <span className="text-emerald-300 font-semibold whitespace-nowrap">
-              {BIOME_LABELS[hud.biome]}
+              {hud.locationMode === 'overworld' ? BIOME_LABELS[hud.biome] : hud.locationName}
             </span>
           </div>
 
@@ -428,8 +525,8 @@ export function GameHud({
             </button>
           </div>
 
-          {/* Z-A Royale Win Counter & Pink Ticket Progress Bar (Reference 2) */}
-          <div className="bg-[#0b1220]/88 border border-white/15 rounded-lg px-3.5 py-2 min-w-[186px] text-right shadow-lg">
+          {/* Z-A Royale Win Counter, Wallet & Pink Ticket Progress Bar (Reference 2) */}
+          <div className="bg-[#0b1220]/88 border border-white/15 rounded-lg px-3.5 py-2 min-w-[204px] text-right shadow-lg">
             <div className="flex items-baseline justify-between gap-3">
               <span className="px-1.5 py-0.5 rounded bg-emerald-400/20 border border-emerald-400/50 text-emerald-300 font-mono-num text-[11px] font-extrabold">
                 RANK {hud.zaRank}
@@ -444,7 +541,17 @@ export function GameHud({
               </div>
             </div>
 
-            <div className="mt-1.5 flex items-center justify-between text-[11px] font-mono-num">
+            <div className="mt-1 flex items-center justify-between text-xs font-mono-num">
+              <span className="flex items-center gap-1 font-bold text-amber-300">
+                <Coins className="w-3.5 h-3.5 shrink-0" />
+                <span>₽ {hud.pokedollars.toLocaleString()}</span>
+              </span>
+              <span className="text-emerald-300 font-semibold">
+                Homes {ownedHousesCount}/{hud.houses.length || 3}
+              </span>
+            </div>
+
+            <div className="mt-1 flex items-center justify-between text-[11px] font-mono-num">
               <span className="text-slate-300">{hud.badges.length}/3 Badges</span>
               <span className="text-pink-300 font-bold">
                 {hud.zaPoints}/{hud.zaNextRankThreshold}
@@ -525,43 +632,76 @@ export function GameHud({
       )}
 
       {/* CONTEXTUAL INTERACTION PROMPT */}
-      {hud.nearbyPrompt && !hud.nurseJoyCenterName && (
-        <div className="fixed bottom-32 left-1/2 -translate-x-1/2 pointer-events-auto">
-          <button
-            type="button"
-            tabIndex={-1}
-            onClick={(e) => {
-              e.currentTarget.blur();
-              onInteract();
-            }}
-            className={`flex items-center gap-3 px-4 py-2 rounded-lg border shadow-xl cursor-pointer transition-colors ${
-              hud.nearbyPrompt.kind === 'pokemon_center'
-                ? 'bg-[#0b1220]/94 border-emerald-400 text-white hover:bg-emerald-950/90'
-                : hud.nearbyPrompt.kind === 'gym'
-                  ? 'bg-[#0b1220]/94 border-amber-400 text-white hover:bg-amber-950/90'
-                  : 'bg-[#0b1220]/92 border-sky-400 text-white hover:bg-sky-950/90'
-            }`}
-          >
-            {hud.nearbyPrompt.kind === 'pokemon_center' ? (
-              <HeartPulse className="w-4 h-4 text-emerald-400 shrink-0" />
-            ) : (
-              <Shield className="w-4 h-4 text-amber-400 shrink-0" />
-            )}
-            <div className="text-left">
-              <div className="text-xs font-bold leading-tight">{hud.nearbyPrompt.title}</div>
-              <div className="text-[11px] text-slate-300 leading-tight">{hud.nearbyPrompt.subtitle}</div>
-            </div>
-            <span className="ml-1 px-2 py-1 rounded bg-white/15 text-xs font-bold text-amber-300 whitespace-nowrap">
-              {hud.nearbyPrompt.actionLabel}
-            </span>
-          </button>
-        </div>
-      )}
+      {hud.nearbyPrompt &&
+        !hud.nurseJoyCenterName &&
+        !hud.houseModalTarget &&
+        !hud.starterModalOpen && (
+          <div className="fixed bottom-32 left-1/2 -translate-x-1/2 pointer-events-auto">
+            <button
+              type="button"
+              tabIndex={-1}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onInteract();
+              }}
+              className={`flex items-center gap-3 px-4 py-2 rounded-lg border shadow-xl cursor-pointer transition-colors ${
+                hud.nearbyPrompt.kind === 'pokemon_center' ||
+                hud.nearbyPrompt.kind === 'enter_pokecenter' ||
+                hud.nearbyPrompt.kind === 'house_bed' ||
+                hud.nearbyPrompt.kind === 'choose_starter'
+                  ? 'bg-[#0b1220]/94 border-emerald-400 text-white hover:bg-emerald-950/90'
+                  : hud.nearbyPrompt.kind === 'gym' ||
+                      hud.nearbyPrompt.kind === 'enter_gym' ||
+                      hud.nearbyPrompt.kind === 'house_for_sale' ||
+                      hud.nearbyPrompt.kind === 'enter_house'
+                    ? 'bg-[#0b1220]/94 border-amber-400 text-white hover:bg-amber-950/90'
+                    : 'bg-[#0b1220]/92 border-sky-400 text-white hover:bg-sky-950/90'
+              }`}
+            >
+              {hud.nearbyPrompt.kind === 'choose_starter' ? (
+                <Sparkles className="w-4 h-4 text-emerald-400 shrink-0" />
+              ) : hud.nearbyPrompt.kind === 'pokemon_center' ||
+                hud.nearbyPrompt.kind === 'enter_pokecenter' ||
+                hud.nearbyPrompt.kind === 'house_bed' ? (
+                <HeartPulse className="w-4 h-4 text-emerald-400 shrink-0" />
+              ) : hud.nearbyPrompt.kind === 'house_for_sale' ||
+                hud.nearbyPrompt.kind === 'enter_house' ? (
+                <Home className="w-4 h-4 text-amber-300 shrink-0" />
+              ) : hud.nearbyPrompt.kind === 'exit_interior' ? (
+                <LogOut className="w-4 h-4 text-sky-300 shrink-0" />
+              ) : hud.nearbyPrompt.kind === 'quest_board' ? (
+                <ScrollText className="w-4 h-4 text-emerald-300 shrink-0" />
+              ) : (
+                <Shield className="w-4 h-4 text-amber-400 shrink-0" />
+              )}
+              <div className="text-left">
+                <div className="text-xs font-bold leading-tight">{hud.nearbyPrompt.title}</div>
+                <div className="text-[11px] text-slate-300 leading-tight">{hud.nearbyPrompt.subtitle}</div>
+              </div>
+              <span className="ml-1 px-2 py-1 rounded bg-white/15 text-xs font-bold text-amber-300 whitespace-nowrap">
+                {hud.nearbyPrompt.actionLabel}
+              </span>
+            </button>
+          </div>
+        )}
 
       {/* BOTTOM PERIMETER: Active Partner + 6-Slot Party Strip (Left) · Diamond 4-Move Wheel + Ball Belt (Right) */}
       <div className="fixed bottom-4 left-4 right-4 flex flex-wrap items-end justify-between gap-4">
         {/* Bottom-Left: Active Partner Card + 6-Slot Z-A Party Strip */}
         <div className="flex flex-col items-start gap-2 pointer-events-auto">
+          {!activePartner && (
+            <div className="bg-[#0b1220]/92 border border-emerald-400/50 rounded-lg px-3.5 py-2.5 max-w-[290px] shadow-xl">
+              <div className="flex items-center gap-2 text-emerald-300 font-display font-bold text-sm">
+                <PokeballIcon ballType="poke" size={16} />
+                <span>Choose Your Starter Pokémon</span>
+              </div>
+              <p className="mt-1 text-xs text-slate-200 leading-snug">
+                Step up to the Starter Showcase Pedestal ahead and press{' '}
+                <strong className="text-amber-300">[B]</strong> to pick Pichu, Riolu, Froakie,
+                or Scorbunny.
+              </p>
+            </div>
+          )}
           {activePartner && activeSp && (
             <div className="bg-[#0b1220]/92 border border-white/15 rounded-lg px-3.5 py-2.5 min-w-[274px] shadow-xl">
               <div className="flex items-center justify-between gap-3">
@@ -836,11 +976,13 @@ export function GameHud({
             <div className="flex items-center justify-between px-5 py-3.5 border-b border-white/10">
               <div>
                 <h2 className="font-display font-bold text-lg text-white">
-                  Lumiose Z-A Journal · Quests, Gyms &amp; Pokédex
+                  Lumiose Z-A Journal · Quests, Gyms, Houses &amp; Pokédex
                 </h2>
                 <p className="text-xs text-slate-400">
-                  Rank <span className="text-emerald-300 font-bold">{hud.zaRank}</span> ({hud.zaPoints} pts) ·
-                  Badges <span className="text-amber-300 font-mono-num">{hud.badges.length}/3</span> ·
+                  Rank <span className="text-emerald-300 font-bold">{hud.zaRank}</span> ({hud.zaPoints} pts) ·{' '}
+                  <span className="text-amber-300 font-mono-num">₽ {hud.pokedollars.toLocaleString()}</span> ·{' '}
+                  Badges <span className="text-amber-300 font-mono-num">{hud.badges.length}/3</span> ·{' '}
+                  Houses <span className="text-emerald-300 font-mono-num">{ownedHousesCount}/{hud.houses.length || 3}</span> ·{' '}
                   Dex <span className="font-mono-num">{hud.pokedexCaught.length}/{POKEMON_SPECIES.length}</span>
                 </p>
               </div>
@@ -853,11 +995,12 @@ export function GameHud({
               </button>
             </div>
 
-            <div className="flex items-center gap-2 px-5 py-2.5 border-b border-white/10 bg-[#0b1220]">
+            <div className="flex flex-wrap items-center gap-2 px-5 py-2.5 border-b border-white/10 bg-[#0b1220]">
               {(
                 [
                   { id: 'quests', label: `Quests (${completedQuestCount}/${hud.quests.length})` },
                   { id: 'gyms', label: `Lumiose Gyms (${hud.badges.length}/3)` },
+                  { id: 'houses', label: `Houses (${ownedHousesCount}/${hud.houses.length || 3})` },
                   { id: 'dex', label: `Pokédex Gen I–VIII (${hud.pokedexCaught.length}/${POKEMON_SPECIES.length})` },
                 ] as const
               ).map((t) => (
@@ -942,10 +1085,58 @@ export function GameHud({
                       <p className="text-xs text-amber-300 mt-2">Prize: {g.badgeName}</p>
                     </div>
                     <div className="mt-3 text-[11px] text-slate-400">
-                      Visit the Gym court in Lumiose and press [B] to battle.
+                      Enter the Gym building in Lumiose with [B] to challenge the Leader inside.
                     </div>
                   </div>
                 ))}
+              </div>
+            )}
+
+            {drawerTab === 'houses' && (
+              <div className="p-5 overflow-y-auto grid grid-cols-1 md:grid-cols-3 gap-3">
+                {hud.houses.map((h) => {
+                  const dx = h.position.x - hud.playerPos.x;
+                  const dz = h.position.z - hud.playerPos.z;
+                  const dist = Math.round(Math.hypot(dx, dz));
+                  const dir = compassBearing(dx, dz);
+                  return (
+                    <div
+                      key={h.id}
+                      className={`p-4 rounded-lg border flex flex-col justify-between ${
+                        h.owned
+                          ? 'bg-emerald-950/35 border-emerald-400/50'
+                          : 'bg-[#162238] border-white/12'
+                      }`}
+                    >
+                      <div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-bold uppercase tracking-wider text-sky-300">
+                            {h.district}
+                          </span>
+                          <span
+                            className={`text-[11px] font-bold ${
+                              h.owned ? 'text-emerald-300' : 'text-amber-300'
+                            }`}
+                          >
+                            {h.owned ? 'OWNED' : 'FOR SALE'}
+                          </span>
+                        </div>
+                        <h3 className="mt-1 font-display font-bold text-base text-white">{h.name}</h3>
+                        <p className="text-sm font-mono-num font-bold text-amber-300 mt-1">
+                          ₽ {h.price.toLocaleString()}
+                        </p>
+                        <p className="text-xs text-slate-300 mt-1.5 font-mono-num">
+                          Distance: {dist}m {dir}
+                        </p>
+                      </div>
+                      <div className="mt-3 text-[11px] text-slate-400">
+                        {h.owned
+                          ? 'Approach the front door and press [B] to enter your private home.'
+                          : 'Follow the golden H on your minimap and press [B] at the sign to buy.'}
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             )}
 
@@ -1015,6 +1206,267 @@ export function GameHud({
                 </div>
               </>
             )}
+          </div>
+        </div>
+      )}
+      {/* FULL LUMIOSE CITY MAP OVERLAY [N] */}
+      {mapOpen && (
+        <div
+          className="fixed inset-0 z-30 flex items-center justify-center bg-black/78 p-4 pointer-events-auto"
+          onClick={onToggleMap}
+        >
+          <div
+            className="w-full max-w-5xl max-h-[88vh] flex flex-col bg-[#0f172a] border border-white/15 rounded-xl overflow-hidden shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between px-5 py-3.5 border-b border-white/10">
+              <div>
+                <h2 className="font-display font-bold text-lg text-white flex items-center gap-2">
+                  <MapPin className="w-5 h-5 text-sky-400" />
+                  Lumiose City Map · {hud.locationMode === 'overworld' ? BIOME_LABELS[hud.biome] : hud.locationName}
+                </h2>
+                <p className="text-xs text-slate-400">
+                  Coords ({Math.round(hud.playerPos.x)}, {Math.round(hud.playerPos.z)}) ·{' '}
+                  {hud.nearestCenter
+                    ? `Nearest Center: ${hud.nearestCenter.distance}m ${hud.nearestCenter.bearing}`
+                    : 'Inside Center'}{' '}
+                  ·{' '}
+                  {hud.nearestGym
+                    ? `Nearest Gym: ${hud.nearestGym.distance}m ${hud.nearestGym.bearing}`
+                    : 'At Gym'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={onToggleMap}
+                className="px-3 py-1.5 rounded-md bg-white/10 hover:bg-white/20 text-xs font-semibold text-white cursor-pointer"
+              >
+                Close [N / Esc]
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto grid grid-cols-1 lg:grid-cols-[auto_1fr] gap-6 items-center">
+              {/* Large Enlarged City Map */}
+              <div className="flex flex-col items-center justify-center">
+                <div className="relative rounded-full p-2 bg-[#0b1220] border-2 border-sky-400/45 shadow-2xl">
+                  <svg
+                    className="w-[300px] h-[300px] sm:w-[410px] sm:h-[410px]"
+                    viewBox="-122 -122 244 244"
+                    aria-label="Expanded Lumiose City Map"
+                  >
+                    <circle cx="0" cy="0" r="110" fill="#182132" stroke="rgba(148,163,184,0.35)" strokeWidth="1.5" />
+                    {/* Cardinal Directions */}
+                    <text x="0" y="-113" textAnchor="middle" fill="#e2e8f0" fontSize="8" fontWeight="800">N</text>
+                    <text x="0" y="119" textAnchor="middle" fill="#94a3b8" fontSize="8" fontWeight="700">S</text>
+                    <text x="116" y="3" textAnchor="middle" fill="#94a3b8" fontSize="8" fontWeight="700">E</text>
+                    <text x="-116" y="3" textAnchor="middle" fill="#94a3b8" fontSize="8" fontWeight="700">W</text>
+
+                    {/* Concentric Boulevards & Avenues */}
+                    <circle cx="0" cy="-2" r="34" fill="none" stroke="rgba(226,232,240,0.24)" strokeWidth="4.5" />
+                    <circle cx="0" cy="-2" r="62" fill="none" stroke="rgba(226,232,240,0.18)" strokeWidth="4.5" />
+                    <circle cx="0" cy="-2" r="92" fill="none" stroke="rgba(226,232,240,0.14)" strokeWidth="3.5" />
+                    <line x1="-108" y1="-3" x2="108" y2="-3" stroke="rgba(226,232,240,0.26)" strokeWidth="5" />
+                    <line x1="0" y1="-108" x2="0" y2="108" stroke="rgba(226,232,240,0.26)" strokeWidth="5" />
+
+                    {/* 6 Wild Zones */}
+                    {LUMIOSE_WILD_ZONES.map((wz, idx) => {
+                      const scale = 100 / PLAYABLE_RADIUS;
+                      const zx = wz.center.x * scale;
+                      const zy = wz.center.z * scale;
+                      const zr = wz.radius * scale;
+                      return (
+                        <g key={wz.id}>
+                          <circle
+                            cx={zx}
+                            cy={zy}
+                            r={zr}
+                            fill="#22c55e33"
+                            stroke="#4ade80bb"
+                            strokeWidth="1.5"
+                          />
+                          <text
+                            x={zx}
+                            y={zy + 2.5}
+                            textAnchor="middle"
+                            fill="#bbf7d0"
+                            fontSize="7"
+                            fontWeight="800"
+                          >
+                            Z{idx + 1}
+                          </text>
+                        </g>
+                      );
+                    })}
+
+                    {/* Buyable / Owned Houses */}
+                    {hud.houses.map((house) => {
+                      const hx = (house.position.x * 100) / PLAYABLE_RADIUS;
+                      const hy = (house.position.z * 100) / PLAYABLE_RADIUS;
+                      return (
+                        <g key={house.id} transform={`translate(${hx}, ${hy})`}>
+                          <circle
+                            cx="0"
+                            cy="0"
+                            r="6.2"
+                            fill={house.owned ? '#065f46' : '#78350f'}
+                            stroke={house.owned ? '#34d399' : '#f59e0b'}
+                            strokeWidth="1.3"
+                          />
+                          <text x="0" y="2.4" textAnchor="middle" fill="#ffffff" fontSize="7" fontWeight="800">
+                            H
+                          </text>
+                        </g>
+                      );
+                    })}
+
+                    {/* 3 Lumiose Gyms */}
+                    {LUMIOSE_GYMS.map((g) => {
+                      const status = hud.gyms.find((s) => s.id === g.id);
+                      const gx = (g.position.x * 100) / PLAYABLE_RADIUS;
+                      const gy = (g.position.z * 100) / PLAYABLE_RADIUS;
+                      return (
+                        <g key={g.id}>
+                          <circle
+                            cx={gx}
+                            cy={gy}
+                            r="9.5"
+                            fill={status?.cleared ? '#22c55e28' : '#f43f5e36'}
+                            stroke={status?.cleared ? '#34d399' : '#f43f5e'}
+                            strokeWidth="1.4"
+                          />
+                          <circle
+                            cx={gx}
+                            cy={gy}
+                            r="4.2"
+                            fill={status?.cleared ? '#34d399' : '#facc15'}
+                            stroke="#0b1220"
+                            strokeWidth="1.2"
+                          />
+                        </g>
+                      );
+                    })}
+
+                    {/* Prism Tower */}
+                    <polygon
+                      points="0,-8 6.5,5 -6.5,5"
+                      transform={`translate(${(LANDMARK_SHRINE.x * 100) / PLAYABLE_RADIUS}, ${(LANDMARK_SHRINE.z * 100) / PLAYABLE_RADIUS})`}
+                      fill="#38bdf8"
+                      stroke="#ffffff"
+                      strokeWidth="0.9"
+                    />
+
+                    {/* 4 Pokemon Centers */}
+                    {LUMIOSE_POKE_CENTERS.map((pc) => {
+                      const cx = (pc.x * 100) / PLAYABLE_RADIUS;
+                      const cy = (pc.z * 100) / PLAYABLE_RADIUS;
+                      return (
+                        <g key={pc.id} transform={`translate(${cx}, ${cy})`}>
+                          <circle cx="0" cy="0" r="6" fill="#0b1220" stroke="#f43f5e" strokeWidth="1.4" />
+                          <rect x="-3.4" y="-1.1" width="6.8" height="2.2" fill="#ffffff" rx="0.4" />
+                          <rect x="-1.1" y="-3.4" width="2.2" height="6.8" fill="#ffffff" rx="0.4" />
+                        </g>
+                      );
+                    })}
+
+                    {/* Player Arrow */}
+                    <g
+                      transform={`translate(${(hud.playerPos.x * 100) / PLAYABLE_RADIUS}, ${(hud.playerPos.z * 100) / PLAYABLE_RADIUS}) rotate(${(-hud.playerPos.yaw * 180) / Math.PI})`}
+                    >
+                      <polygon points="0,-9.5 6,6.5 0,3.2 -6,6.5" fill="#38bdf8" stroke="#ffffff" strokeWidth="1.5" />
+                    </g>
+                  </svg>
+                </div>
+              </div>
+
+              {/* Tactical Legend & Live Distance Directory */}
+              <div className="flex flex-col gap-3.5 text-xs">
+                <div>
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-rose-300 mb-1.5">
+                    Pokémon Centers (+)
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                    {LUMIOSE_POKE_CENTERS.map((pc) => {
+                      const dx = pc.x - hud.playerPos.x;
+                      const dz = pc.z - hud.playerPos.z;
+                      const dist = Math.round(Math.hypot(dx, dz));
+                      const dir = dist <= 3 ? 'HERE' : compassBearing(dx, dz);
+                      return (
+                        <div key={pc.id} className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded bg-[#162238] border border-white/10">
+                          <span className="truncate text-slate-200">{pc.name.replace(' Pokémon Center', '')}</span>
+                          <span className="font-mono-num font-bold text-rose-300 shrink-0">{dist}m {dir}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div>
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-amber-300 mb-1.5">
+                    Lumiose Gyms
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+                    {LUMIOSE_GYMS.map((g) => {
+                      const status = hud.gyms.find((s) => s.id === g.id);
+                      const dx = g.position.x - hud.playerPos.x;
+                      const dz = g.position.z - hud.playerPos.z;
+                      const dist = Math.round(Math.hypot(dx, dz));
+                      const dir = dist <= 3 ? 'HERE' : compassBearing(dx, dz);
+                      return (
+                        <div key={g.id} className="px-2.5 py-1.5 rounded bg-[#162238] border border-white/10">
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="font-semibold text-white truncate">{g.name.replace(' Gym', '')}</span>
+                            <span className="font-mono-num font-bold text-amber-300 shrink-0">{dist}m {dir}</span>
+                          </div>
+                          <div className="text-[10px] text-slate-400 mt-0.5">
+                            {status?.cleared ? 'Badge Earned' : `${g.leaderName} · ${g.specialty}`}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div>
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-emerald-300 mb-1.5">
+                    Wild Zones &amp; Houses
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                    {LUMIOSE_WILD_ZONES.map((wz, idx) => {
+                      const dx = wz.center.x - hud.playerPos.x;
+                      const dz = wz.center.z - hud.playerPos.z;
+                      const dist = Math.round(Math.hypot(dx, dz));
+                      const dir = dist <= wz.radius ? 'INSIDE' : compassBearing(dx, dz);
+                      return (
+                        <div key={wz.id} className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded bg-[#162238] border border-white/10">
+                          <span className="truncate text-slate-200">
+                            <strong className="text-emerald-300">Z{idx + 1}</strong> {wz.label.split(' · ')[1]}
+                          </span>
+                          <span className="font-mono-num font-bold text-emerald-300 shrink-0">
+                            {dir === 'INSIDE' ? 'INSIDE' : `${dist}m ${dir}`}
+                          </span>
+                        </div>
+                      );
+                    })}
+                    {hud.houses.map((h) => {
+                      const dx = h.position.x - hud.playerPos.x;
+                      const dz = h.position.z - hud.playerPos.z;
+                      const dist = Math.round(Math.hypot(dx, dz));
+                      const dir = dist <= 4 ? 'HERE' : compassBearing(dx, dz);
+                      return (
+                        <div key={h.id} className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded bg-[#162238] border border-white/10">
+                          <span className="truncate text-slate-200">
+                            <strong className={h.owned ? 'text-emerald-300' : 'text-amber-300'}>H</strong> {h.name}
+                          </span>
+                          <span className="font-mono-num font-bold text-amber-300 shrink-0">
+                            {h.owned ? 'OWNED' : `${dist}m ${dir}`}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
       )}

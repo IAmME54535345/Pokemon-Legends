@@ -43,6 +43,8 @@ export type MoveShape = 'projectile' | 'dash' | 'aoe_ring' | 'beam';
 
 export type GamePhase = 'title' | 'playing' | 'paused' | 'victory' | 'gameover';
 
+export type LocationMode = 'overworld' | 'pokecenter' | 'gym' | 'house';
+
 export interface MoveDef {
   name: string;
   type: PokemonType;
@@ -84,6 +86,7 @@ export interface PokemonSpecies {
   policy: BehaviorPolicy;
   preferredBiomes: BiomeType[];
   weatherBoost: WeatherType;
+  evolvesTo?: { speciesId: string; level: number };
   moves: [MoveDef, MoveDef, MoveDef, MoveDef];
 }
 
@@ -110,6 +113,7 @@ export interface QuestProgress {
   completed: boolean;
   rewardText: string;
   rewardZaPoints: number;
+  rewardPokedollars: number;
 }
 
 export interface GymDef {
@@ -133,8 +137,44 @@ export interface GymStatus {
   activeBattleStage: number; // -1 when not battling
 }
 
+export interface HouseDef {
+  id: string;
+  name: string;
+  district: string;
+  price: number;
+  accentHex: number;
+  position: { x: number; z: number; yaw: number };
+}
+
+export interface HouseStatus {
+  id: string;
+  name: string;
+  district: string;
+  price: number;
+  owned: boolean;
+  position: { x: number; z: number };
+}
+
+export interface NearestLandmarkInfo {
+  id: string;
+  name: string;
+  distance: number;
+  bearing: string;
+}
+
 export interface NearbyPrompt {
-  kind: 'pokemon_center' | 'gym' | 'wild_challenge';
+  kind:
+    | 'choose_starter'
+    | 'pokemon_center'
+    | 'enter_pokecenter'
+    | 'exit_interior'
+    | 'quest_board'
+    | 'enter_gym'
+    | 'gym'
+    | 'house_for_sale'
+    | 'enter_house'
+    | 'house_bed'
+    | 'wild_challenge';
   id: string;
   title: string;
   subtitle: string;
@@ -171,10 +211,16 @@ export interface VsBannerState {
 
 export interface HudSnapshot {
   phase: GamePhase;
+  starterChosen: boolean;
+  starterModalOpen: boolean;
+  locationMode: LocationMode;
+  locationName: string;
   weather: WeatherType;
   weatherTimer: number;
   biome: BiomeType;
   playerPos: { x: number; z: number; yaw: number };
+  nearestCenter: NearestLandmarkInfo | null;
+  nearestGym: NearestLandmarkInfo | null;
   pointerLocked: boolean;
   party: PartyPokemon[];
   activePartyIndex: number;
@@ -190,6 +236,7 @@ export interface HudSnapshot {
   selectedBall: BallType;
   balls: Record<BallType, number>;
   berries: number;
+  pokedollars: number;
   pokedexCaught: string[];
   zaRank: string;
   zaPoints: number;
@@ -198,19 +245,20 @@ export interface HudSnapshot {
   badges: string[];
   quests: QuestProgress[];
   gyms: GymStatus[];
+  houses: HouseStatus[];
   activeGymId: string | null;
   nearbyPrompt: NearbyPrompt | null;
   nurseJoyCenterName: string | null;
+  houseModalTarget: HouseStatus | null;
   vsBanner: VsBannerState | null;
   stats: {
     caughtCount: number;
     defeatedCount: number;
     propsDestroyed: number;
-    alphaDefeated: boolean;
+    alphaDefeated: false | boolean;
     elapsedSeconds: number;
   };
   target: TargetInfo | null;
   recentEvents: FloatingEvent[];
   outcomeReason: string;
 }
-

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { HeartPulse, PackagePlus, LogOut, CheckCircle2 } from 'lucide-react';
+import { HeartPulse, PackagePlus, LogOut, CheckCircle2, Coins, ShoppingBag, ScrollText } from 'lucide-react';
 import type { BallType, PartyPokemon } from '../game/types';
 
 interface NurseJoyModalProps {
@@ -7,8 +7,12 @@ interface NurseJoyModalProps {
   party: PartyPokemon[];
   balls: Record<BallType, number>;
   berries: number;
+  pokedollars: number;
   onHeal: () => void;
   onRestock: () => void;
+  onBuyItem: (item: BallType | 'berry') => boolean;
+  onOpenQuests: () => void;
+  onChooseStarter?: () => void;
   onClose: () => void;
 }
 
@@ -17,14 +21,21 @@ export function NurseJoyModal({
   party,
   balls,
   berries,
+  pokedollars,
   onHeal,
   onRestock,
+  onBuyItem,
+  onOpenQuests,
+  onChooseStarter,
   onClose,
 }: NurseJoyModalProps) {
+  const noPartner = party.length === 0;
   const [dialogue, setDialogue] = useState(
-    'Bonjour, and welcome to the Pokémon Center! How can we be of service?',
+    noPartner
+      ? 'Bonjour! Please choose your Partner Pokémon at the Starter Showcase Pedestal right in the lobby first!'
+      : 'Bonjour, and welcome to the Pokémon Center! How can we be of service?',
   );
-  const [actionTaken, setActionTaken] = useState<'none' | 'healed' | 'restocked'>('none');
+  const [actionTaken, setActionTaken] = useState<'none' | 'healed' | 'restocked' | 'bought'>('none');
 
   if (!centerName) return null;
 
@@ -111,18 +122,24 @@ export function NurseJoyModal({
             <rect x="0" y="252" width="640" height="7" fill="#e11d48" />
           </svg>
 
-          <div className="relative z-10 w-full px-5 pb-3 flex items-center justify-between">
+          <div className="relative z-10 w-full px-5 pb-3 flex items-center justify-between gap-2">
             <span className="px-3 py-1 rounded-md bg-[#0b1220]/90 text-xs font-bold text-rose-300 border border-rose-400/40">
               {centerName}
             </span>
-            <span className="px-3 py-1 rounded-md bg-[#0b1220]/90 text-xs font-mono-num text-emerald-300 border border-emerald-400/40">
-              Party {party.filter((m) => m.hp > 0).length}/{party.length} Ready
-            </span>
+            <div className="flex items-center gap-2">
+              <span className="px-3 py-1 rounded-md bg-[#0b1220]/90 text-xs font-mono-num text-amber-300 border border-amber-400/40 flex items-center gap-1">
+                <Coins className="w-3.5 h-3.5" />
+                ₽ {pokedollars.toLocaleString()}
+              </span>
+              <span className="px-3 py-1 rounded-md bg-[#0b1220]/90 text-xs font-mono-num text-emerald-300 border border-emerald-400/40">
+                Party {party.filter((m) => m.hp > 0).length}/{party.length} Ready
+              </span>
+            </div>
           </div>
         </div>
 
-        {/* Legends Z-A Clean Rounded White Dialogue Box + Service Buttons */}
-        <div className="p-5 bg-[#111827] flex flex-col gap-4">
+        {/* Legends Z-A Clean Rounded White Dialogue Box + Service & Mart Buttons */}
+        <div className="p-5 bg-[#111827] flex flex-col gap-3.5">
           <div className="bg-white text-slate-900 rounded-2xl px-6 py-4 shadow-md border-2 border-slate-200">
             <div className="text-xs font-bold uppercase tracking-wider text-rose-600 mb-1">
               Nurse Joy
@@ -141,20 +158,34 @@ export function NurseJoyModal({
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-            <button
-              type="button"
-              onClick={() => {
-                onHeal();
-                setActionTaken('healed');
-                setDialogue(
-                  'Voilà! Your Pokémon are completely refreshed and ready for action in Lumiose City!',
-                );
-              }}
-              className="flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-display font-bold text-sm cursor-pointer transition-colors"
-            >
-              <HeartPulse className="w-4 h-4 shrink-0" />
-              <span>{needsHeal ? 'Heal Party Pokémon' : 'Restore Full Party'}</span>
-            </button>
+            {noPartner && onChooseStarter ? (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onChooseStarter();
+                }}
+                className="flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-display font-bold text-sm cursor-pointer transition-colors"
+              >
+                <HeartPulse className="w-4 h-4 shrink-0" />
+                <span>Choose Starter Pokémon</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  onHeal();
+                  setActionTaken('healed');
+                  setDialogue(
+                    'Voilà! Your Pokémon are completely refreshed and ready for action in Lumiose City!',
+                  );
+                }}
+                className="flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-display font-bold text-sm cursor-pointer transition-colors"
+              >
+                <HeartPulse className="w-4 h-4 shrink-0" />
+                <span>{needsHeal ? 'Heal Party Pokémon' : 'Restore Full Party'}</span>
+              </button>
+            )}
 
             <button
               type="button"
@@ -168,17 +199,75 @@ export function NurseJoyModal({
               className="flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-sky-400 hover:bg-sky-300 text-slate-950 font-display font-bold text-sm cursor-pointer transition-colors"
             >
               <PackagePlus className="w-4 h-4 shrink-0" />
-              <span>Restock Balls &amp; Berries</span>
+              <span>Restock Supplies</span>
             </button>
 
             <button
               type="button"
-              onClick={onClose}
-              className="flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-white/10 hover:bg-white/20 text-white font-semibold text-sm cursor-pointer transition-colors"
+              onClick={() => {
+                onClose();
+                onOpenQuests();
+              }}
+              className="flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-display font-bold text-sm cursor-pointer transition-colors"
             >
-              <LogOut className="w-4 h-4 shrink-0" />
-              <span>Goodbye [B]</span>
+              <ScrollText className="w-4 h-4 shrink-0" />
+              <span>Quests &amp; Gyms</span>
             </button>
+          </div>
+
+          {/* Poké Mart Spend ₽ Counter */}
+          <div className="pt-2 border-t border-white/10 flex flex-col gap-2">
+            <div className="flex items-center justify-between text-[11px] text-slate-300">
+              <span className="flex items-center gap-1.5 font-bold uppercase tracking-wider text-sky-300">
+                <ShoppingBag className="w-3.5 h-3.5" />
+                Poké Mart Counter
+              </span>
+              <span className="font-mono-num text-amber-300 font-bold">
+                Balance: ₽ {pokedollars.toLocaleString()}
+              </span>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+              {(
+                [
+                  { id: 'poke', label: 'Poké Ball', price: 100 },
+                  { id: 'great', label: 'Great Ball', price: 250 },
+                  { id: 'ultra', label: 'Ultra Ball', price: 500 },
+                  { id: 'berry', label: 'Oran Berry', price: 150 },
+                ] as const
+              ).map((item) => {
+                const afford = pokedollars >= item.price;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    disabled={!afford}
+                    onClick={() => {
+                      if (onBuyItem(item.id)) {
+                        setActionTaken('bought');
+                        setDialogue(`Thank you! Added ${item.label} to your satchel.`);
+                      }
+                    }}
+                    className={`px-2.5 py-2 rounded-lg border text-left transition-colors ${
+                      afford
+                        ? 'bg-[#162238] hover:bg-[#1e2f4d] border-sky-400/40 text-white cursor-pointer'
+                        : 'bg-[#0b1220] border-white/10 text-slate-500 cursor-not-allowed'
+                    }`}
+                  >
+                    <div className="text-[11px] font-bold leading-tight">{item.label}</div>
+                    <div className="text-[10px] font-mono-num text-amber-300">₽ {item.price}</div>
+                  </button>
+                );
+              })}
+
+              <button
+                type="button"
+                onClick={onClose}
+                className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-white/10 hover:bg-white/20 text-white font-semibold text-xs cursor-pointer transition-colors"
+              >
+                <LogOut className="w-3.5 h-3.5 shrink-0" />
+                <span>Close [B]</span>
+              </button>
+            </div>
           </div>
         </div>
       </div>
