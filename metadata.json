@@ -1,0 +1,6 @@
+{
+  "name": "Prism Wilds: Horizons",
+  "description": "First-person open-world creature capture and real-time combat adventure across Generations 1-8 with dynamic weather and destructible environments.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

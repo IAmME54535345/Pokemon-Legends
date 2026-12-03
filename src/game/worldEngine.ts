@@ -1,0 +1,3560 @@
+import * as THREE from 'three';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { soundEngine } from './audio';
+import {
+  BALL_LABELS,
+  WEATHER_LABELS,
+  awardPokemonXp,
+  calculateCatchProbability,
+  calculateCombatDamage,
+  createPartyPokemon,
+  getZaNextRankThreshold,
+  getZaRankFromPoints,
+  nextWeatherInCycle,
+} from './combatMath';
+import { POKEMON_SPECIES, TYPE_COLORS, getSpeciesById } from './pokemonData';
+import {
+  type DestructibleKind,
+  buildDestructibleMesh,
+  buildGymArenaMesh,
+  buildPokeballMesh,
+  buildPokemonCenterMesh,
+  buildPokemonMesh,
+  buildPrismShrineMesh,
+  buildTrainerMesh,
+  buildWildZoneRing,
+  createFloatingBadgeSprite,
+  drawBadgeCanvas,
+  getCobbleTexture,
+  getFacadeTexture,
+  getRoofTileTexture,
+  getStoneBumpTexture,
+} from './pokemonMeshes';
+import {
+  LUMIOSE_GYMS,
+  LUMIOSE_POKE_CENTERS,
+  type QuestEventType,
+  applyQuestEvent,
+  createInitialQuests,
+} from './quests';
+import {
+  LANDMARK_SHRINE,
+  LUMIOSE_WILD_ZONES,
+  PLAYABLE_RADIUS,
+  SPAWN_POS,
+  WATER_LEVEL,
+  WORLD_RADIUS,
+  biomeAt,
+  clampPlayableXZ,
+  groundHeightAt,
+} from './terrain';
+import type {
+  BallType,
+  FloatingEvent,
+  GamePhase,
+  GymStatus,
+  HudSnapshot,
+  NearbyPrompt,
+  PartyPokemon,
+  PokemonSpecies,
+  PokemonType,
+  QuestProgress,
+  TargetInfo,
+  VsBannerState,
+} from './types';
+import { DynamicWeatherSystem } from './weatherSystem';
+
+interface WildEntity {
+  uid: string;
+  species: PokemonSpecies;
+  level: number;
+  hp: number;
+  maxHp: number;
+  isAlpha: boolean;
+  isGymPokemon: boolean;
+  gymId: string | null;
+  engaged: boolean;
+  root: THREE.Group;
+  bodyGroup: THREE.Group;
+  hitMeshes: THREE.Mesh[];
+  telegraphRing: THREE.Mesh;
+  badgeSprite: THREE.Sprite;
+  badgeCanvas: HTMLCanvasElement;
+  badgeTexture: THREE.CanvasTexture;
+  pos: THREE.Vector3;
+  vel: THREE.Vector3;
+  yaw: number;
+  state: 'roam' | 'windup' | 'lunge' | 'recover' | 'capturing' | 'ko';
+  stateTimer: number;
+  aiCooldown: number;
+  hitFlashTimer: number;
+  roamTarget: THREE.Vector3;
+  orbitDir: number;
+}
+
+interface DestructibleEntity {
+  uid: string;
+  kind: DestructibleKind;
+  name: string;
+  hp: number;
+  maxHp: number;
+  root: THREE.Group;
+  hitMeshes: THREE.Mesh[];
+  coreMat: THREE.MeshStandardMaterial;
+  pos: THREE.Vector3;
+  shakeTimer: number;
+  respawnTimer: number;
+  alive: boolean;
+}
+
+interface ActiveProjectile {
+  active: boolean;
+  fromPartner: boolean;
+  pos: THREE.Vector3;
+  vel: THREE.Vector3;
+  life: number;
+  radius: number;
+  damage: number;
+  propDamage: number;
+  moveName: string;
+  moveType: PokemonType;
+  colorHex: number;
+  mesh: THREE.Mesh;
+}
+
+interface AoeRingEffect {
+  active: boolean;
+  life: number;
+  maxLife: number;
+  maxRadius: number;
+  mesh: THREE.Mesh;
+}
+
+interface BeamEffect {
+  active: boolean;
+  life: number;
+  maxLife: number;
+  mesh: THREE.Mesh;
+}
+
+interface ActivePokeball {
+  active: boolean;
+  ballType: BallType;
+  pos: THREE.Vector3;
+  vel: THREE.Vector3;
+  mesh: THREE.Group;
+  phase: 'flight' | 'wobble';
+  targetWild: WildEntity | null;
+  wobbleTimer: number;
+  wobbleCount: number;
+  maxWobbles: number;
+  willCatch: boolean;
+}
+
+interface DebrisParticle {
+  active: boolean;
+  pos: THREE.Vector3;
+  vel: THREE.Vector3;
+  rot: THREE.Vector3;
+  life: number;
+  maxLife: number;
+  scale: number;
+  color: THREE.Color;
+}
+
+interface BuildingCollider {
+  x: number;
+  z: number;
+  radius: number;
+}
+
+interface CenterInstance {
+  id: string;
+  name: string;
+  pos: THREE.Vector3;
+  padPos: THREE.Vector3;
+  healPadRing: THREE.Mesh;
+}
+
+interface GymInstance {
+  def: (typeof LUMIOSE_GYMS)[number];
+  pos: THREE.Vector3;
+  battleRing: THREE.Mesh;
+  badgeSprite: THREE.Sprite;
+  badgeCanvas: HTMLCanvasElement;
+  badgeTexture: THREE.CanvasTexture;
+}
+
+const _v1 = new THREE.Vector3();
+const _v2 = new THREE.Vector3();
+const _v3 = new THREE.Vector3();
+const _forward = new THREE.Vector3();
+const _right = new THREE.Vector3();
+const _rayDir = new THREE.Vector3();
+const _dummy = new THREE.Object3D();
+const _color = new THREE.Color();
+const _up = new THREE.Vector3(0, 1, 0);
+
+export class PrismWorldEngine {
+  private container: HTMLElement;
+  private onHudUpdate: (snapshot: HudSnapshot) => void;
+  private isSoftwareGl: boolean;
+  private renderer: THREE.WebGLRenderer;
+  private scene: THREE.Scene;
+  private camera: THREE.PerspectiveCamera;
+  private sunLight: THREE.DirectionalLight;
+  private hemiLight: THREE.HemisphereLight;
+  private weatherSystem: DynamicWeatherSystem;
+  private shrineGroup: THREE.Group;
+  private wildZoneRings: THREE.Group[] = [];
+  private buildingColliders: BuildingCollider[] = [];
+  private pokeCenters: CenterInstance[] = [];
+  private gymInstances: GymInstance[] = [];
+
+  private frameId = 0;
+  private disposed = false;
+  private lastTime = performance.now();
+  private hudThrottle = 0;
+  private resizeObserver: ResizeObserver;
+
+  // Game state
+  private phase: GamePhase = 'title';
+  private starterId = 'pikachu';
+  private weatherTimer = 42;
+  private elapsedSeconds = 0;
+  private hitstopTimer = 0;
+  private trauma = 0;
+  private outcomeReason = '';
+
+  // Third-Person Player & Trainer Character state
+  private trainerMesh: ReturnType<typeof buildTrainerMesh>;
+  private playerPos = new THREE.Vector3(SPAWN_POS.x, groundHeightAt(SPAWN_POS.x, SPAWN_POS.z), SPAWN_POS.z);
+  private playerVel = new THREE.Vector3();
+  private trainerYaw = Math.PI;
+  private yaw = 0;
+  private pitch = -0.18;
+  private onGround = true;
+  private coyoteTimer = 0;
+  private jumpBufferTimer = 0;
+  private walkDist = 0;
+  private pointerLocked = false;
+  private isDraggingLook = false;
+  private lastDragX = 0;
+  private lastDragY = 0;
+  private throwAnimTimer = 0;
+
+  // Inputs
+  private heldKeys = new Set<string>();
+  private justPressed = new Set<string>();
+
+  // Party, Z-A Combat, Mega Evolution, Quests, Badges & Gyms
+  private party: PartyPokemon[] = [];
+  private activePartyIndex = 0;
+  private megaCharge = 55;
+  private isMegaActive = false;
+  private megaTimer = 0;
+  private moveCds: [number, number, number, number] = [0, 0, 0, 0];
+  private dodgeCd = 0;
+  private guardTimer = 0;
+  private selectedBall: BallType = 'poke';
+  private balls: Record<BallType, number> = { poke: 18, great: 6, ultra: 3 };
+  private berries = 4;
+  private pokedexCaught = new Set<string>();
+  private zaPoints = 0;
+  private zaRank = 'Z';
+  private royaleWins = 0;
+  private rankAVictoryTriggered = false;
+  private badges = new Set<string>();
+  private quests: QuestProgress[] = createInitialQuests();
+  private gymStages = new Map<string, number>(); // -1 = idle, 0..N = battling roster index
+  private clearedGyms = new Set<string>();
+  private activeGymId: string | null = null;
+  private nearbyPrompt: NearbyPrompt | null = null;
+  private nurseJoyCenterName: string | null = null;
+  private vsBanner: VsBannerState | null = null;
+  private vsBannerTimer = 0;
+  private alertLevel: 'none' | 'spotted' | 'combat' = 'none';
+  private stats = {
+    caughtCount: 1,
+    defeatedCount: 0,
+    propsDestroyed: 0,
+    alphaDefeated: false,
+    elapsedSeconds: 0,
+  };
+
+  // Partner 3D actor & Mega Aura
+  private partnerMesh: ReturnType<typeof buildPokemonMesh> | null = null;
+  private partnerMegaHalo: THREE.Mesh | null = null;
+  private partnerMegaRing: THREE.Mesh | null = null;
+  private partnerCastBadge: { sprite: THREE.Sprite; canvas: HTMLCanvasElement; texture: THREE.CanvasTexture } | null = null;
+  private partnerCastLabel: string | null = null;
+  private partnerCastTimer = 0;
+  private partnerRecalled = false;
+  private partnerPos = new THREE.Vector3();
+  private partnerYaw = Math.PI;
+  private partnerAttackAnim = 0;
+  private partnerDashTimer = 0;
+  private partnerDashOffset = new THREE.Vector3();
+  private partnerHitFlash = 0;
+
+  // World actors & pools
+  private wilds: WildEntity[] = [];
+  private destructibles: DestructibleEntity[] = [];
+  private projectiles: ActiveProjectile[] = [];
+  private aoeRings: AoeRingEffect[] = [];
+  private beams: BeamEffect[] = [];
+  private pokeballs: ActivePokeball[] = [];
+  private debrisPool: DebrisParticle[] = [];
+  private debrisMesh: THREE.InstancedMesh;
+  private events: FloatingEvent[] = [];
+  private nextEventId = 1;
+  private currentTarget: TargetInfo | null = null;
+  private lockedWild: WildEntity | null = null;
+  private lockedProp: DestructibleEntity | null = null;
+
+  constructor(container: HTMLElement, onHudUpdate: (snapshot: HudSnapshot) => void) {
+    this.container = container;
+    this.onHudUpdate = onHudUpdate;
+
+    this.isSoftwareGl = (() => {
+      const probe = document.createElement('canvas').getContext('webgl2');
+      if (!probe) return true;
+      const ext = probe.getExtension('WEBGL_debug_renderer_info');
+      const param = ext ? ext.UNMASKED_RENDERER_WEBGL : probe.RENDERER;
+      const gpu = String(probe.getParameter(param));
+      probe.getExtension('WEBGL_lose_context')?.loseContext();
+      return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+    })();
+
+    this.renderer = new THREE.WebGLRenderer({
+      antialias: !this.isSoftwareGl,
+      powerPreference: 'high-performance',
+    });
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.08;
+    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+    this.renderer.shadowMap.enabled = !this.isSoftwareGl;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight);
+    this.renderer.domElement.style.display = 'block';
+    this.renderer.domElement.style.width = '100%';
+    this.renderer.domElement.style.height = '100%';
+    this.renderer.domElement.setAttribute('data-testid', 'world-canvas');
+    container.appendChild(this.renderer.domElement);
+
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color(0xb6def7);
+    this.scene.fog = new THREE.FogExp2(0xaed7f2, 0.0036);
+
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    pmrem.dispose();
+
+    const w = container.clientWidth || window.innerWidth;
+    const h = container.clientHeight || window.innerHeight;
+    this.camera = new THREE.PerspectiveCamera(64, w / h, 0.15, 520);
+    this.scene.add(this.camera);
+
+    // Outdoor daylight rig
+    this.hemiLight = new THREE.HemisphereLight(0x9bd4f7, 0x4b6b3b, 1.0);
+    this.scene.add(this.hemiLight);
+
+    this.sunLight = new THREE.DirectionalLight(0xfff5db, 2.25);
+    this.sunLight.position.set(56, 86, 42);
+    this.sunLight.castShadow = !this.isSoftwareGl;
+    this.sunLight.shadow.mapSize.set(2048, 2048);
+    this.sunLight.shadow.camera.near = 5;
+    this.sunLight.shadow.camera.far = 230;
+    const d = 88;
+    this.sunLight.shadow.camera.left = -d;
+    this.sunLight.shadow.camera.right = d;
+    this.sunLight.shadow.camera.top = d;
+    this.sunLight.shadow.camera.bottom = -d;
+    this.sunLight.shadow.bias = -0.0004;
+    this.sunLight.shadow.normalBias = 0.02;
+    this.scene.add(this.sunLight);
+    this.scene.add(this.sunLight.target);
+
+    this.weatherSystem = new DynamicWeatherSystem(this.scene);
+
+    // Build Lumiose City avenues, Pokemon Centers, Gyms, Parisian buildings, & Prism Tower
+    this.buildPokemonCenters();
+    this.buildGyms();
+    this.buildLandscape();
+
+    this.shrineGroup = buildPrismShrineMesh();
+    this.shrineGroup.position.set(
+      LANDMARK_SHRINE.x,
+      groundHeightAt(LANDMARK_SHRINE.x, LANDMARK_SHRINE.z),
+      LANDMARK_SHRINE.z,
+    );
+    this.scene.add(this.shrineGroup);
+    this.buildingColliders.push({ x: LANDMARK_SHRINE.x, z: LANDMARK_SHRINE.z, radius: 9.8 });
+
+    // Third-person Trainer Mesh
+    this.trainerMesh = buildTrainerMesh();
+    this.trainerMesh.root.position.copy(this.playerPos);
+    this.trainerMesh.root.rotation.y = this.trainerYaw;
+    this.scene.add(this.trainerMesh.root);
+
+    // Pooled debris ring buffer
+    const debrisCount = 160;
+    const debrisGeo = new THREE.DodecahedronGeometry(0.24, 0);
+    const debrisMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.72,
+      metalness: 0.12,
+    });
+    this.debrisMesh = new THREE.InstancedMesh(debrisGeo, debrisMat, debrisCount);
+    this.debrisMesh.frustumCulled = false;
+    this.scene.add(this.debrisMesh);
+    for (let i = 0; i < debrisCount; i++) {
+      this.debrisPool.push({
+        active: false,
+        pos: new THREE.Vector3(),
+        vel: new THREE.Vector3(),
+        rot: new THREE.Vector3(),
+        life: 0,
+        maxLife: 1,
+        scale: 0,
+        color: new THREE.Color(0xffffff),
+      });
+      _dummy.scale.setScalar(0);
+      _dummy.updateMatrix();
+      this.debrisMesh.setMatrixAt(i, _dummy.matrix);
+    }
+
+    // Projectile pool
+    const projGeo = new THREE.SphereGeometry(0.32, 12, 10);
+    for (let i = 0; i < 24; i++) {
+      const mat = new THREE.MeshStandardMaterial({
+        color: 0xfacc15,
+        emissive: new THREE.Color(0xfacc15),
+        emissiveIntensity: 1.4,
+        roughness: 0.2,
+      });
+      const mesh = new THREE.Mesh(projGeo, mat);
+      mesh.visible = false;
+      this.scene.add(mesh);
+      this.projectiles.push({
+        active: false,
+        fromPartner: true,
+        pos: new THREE.Vector3(),
+        vel: new THREE.Vector3(),
+        life: 0,
+        radius: 0.45,
+        damage: 20,
+        propDamage: 20,
+        moveName: 'Strike',
+        moveType: 'Normal',
+        colorHex: 0xfacc15,
+        mesh,
+      });
+    }
+
+    // AoE Ring shockwave pool
+    const aoeGeo = new THREE.TorusGeometry(1, 0.08, 8, 36);
+    aoeGeo.rotateX(Math.PI / 2);
+    for (let i = 0; i < 6; i++) {
+      const mat = new THREE.MeshBasicMaterial({
+        color: 0xfacc15,
+        transparent: true,
+        opacity: 0.85,
+        depthWrite: false,
+      });
+      const mesh = new THREE.Mesh(aoeGeo, mat);
+      mesh.visible = false;
+      this.scene.add(mesh);
+      this.aoeRings.push({ active: false, life: 0, maxLife: 0.42, maxRadius: 9, mesh });
+    }
+
+    // Beam laser pool
+    const beamGeo = new THREE.CylinderGeometry(0.24, 0.34, 1, 10);
+    beamGeo.translate(0, 0.5, 0);
+    for (let i = 0; i < 4; i++) {
+      const mat = new THREE.MeshBasicMaterial({
+        color: 0x38bdf8,
+        transparent: true,
+        opacity: 0.9,
+        depthWrite: false,
+      });
+      const mesh = new THREE.Mesh(beamGeo, mat);
+      mesh.visible = false;
+      this.scene.add(mesh);
+      this.beams.push({ active: false, life: 0, maxLife: 0.32, mesh });
+    }
+
+    // Pokeball flight pool
+    for (let i = 0; i < 6; i++) {
+      const mesh = buildPokeballMesh('poke');
+      mesh.visible = false;
+      this.scene.add(mesh);
+      this.pokeballs.push({
+        active: false,
+        ballType: 'poke',
+        pos: new THREE.Vector3(),
+        vel: new THREE.Vector3(),
+        mesh,
+        phase: 'flight',
+        targetWild: null,
+        wobbleTimer: 0,
+        wobbleCount: 0,
+        maxWobbles: 2,
+        willCatch: false,
+      });
+    }
+
+    // Populate destructible props & initial wild Gen 1-8 Pokemon
+    this.populateDestructibles();
+    this.populateInitialWilds();
+    this.resetRunState(this.starterId, 'title');
+
+    if (!this.isSoftwareGl) {
+      this.renderer.compile(this.scene, this.camera);
+    }
+
+    this.resizeObserver = new ResizeObserver(() => this.handleResize());
+    this.resizeObserver.observe(container);
+    this.bindEvents();
+
+    this.lastTime = performance.now();
+    this.tick();
+  }
+
+  private buildPokemonCenters(): void {
+    for (const cfg of LUMIOSE_POKE_CENTERS) {
+      const built = buildPokemonCenterMesh();
+      const y = groundHeightAt(cfg.x, cfg.z);
+      built.root.position.set(cfg.x, y, cfg.z);
+      built.root.rotation.y = cfg.yaw;
+      this.scene.add(built.root);
+
+      const badge = createFloatingBadgeSprite({
+        topLabel: 'POKÉMON CENTER',
+        mainLabel: 'Heal Party [B]',
+        accentHex: '#34d399',
+      });
+      badge.sprite.position.set(0, 7.4, 0);
+      badge.sprite.scale.set(4.1, 1.28, 1);
+      built.root.add(badge.sprite);
+
+      const padOffset = new THREE.Vector3(0, 0, 6.3).applyAxisAngle(_up, cfg.yaw);
+      this.pokeCenters.push({
+        id: cfg.id,
+        name: cfg.name,
+        pos: new THREE.Vector3(cfg.x, y, cfg.z),
+        padPos: new THREE.Vector3(cfg.x + padOffset.x, y, cfg.z + padOffset.z),
+        healPadRing: built.healPadRing,
+      });
+      this.buildingColliders.push({ x: cfg.x, z: cfg.z, radius: 5.0 });
+    }
+  }
+
+  private buildGyms(): void {
+    for (const def of LUMIOSE_GYMS) {
+      const built = buildGymArenaMesh(def.colorHex);
+      const y = groundHeightAt(def.position.x, def.position.z);
+      built.root.position.set(def.position.x, y, def.position.z);
+      // Face toward Prism Tower / Centrico Avenue
+      const yawToCenter = Math.atan2(-def.position.x, -def.position.z);
+      built.root.rotation.y = yawToCenter;
+      this.scene.add(built.root);
+
+      const hexStr = `#${def.colorHex.toString(16).padStart(6, '0')}`;
+      const badge = createFloatingBadgeSprite({
+        topLabel: `GYM · ${def.specialty.toUpperCase()}`,
+        mainLabel: `Leader ${def.leaderName}`,
+        accentHex: hexStr,
+        badgeText: '[B] Duel',
+      });
+      badge.sprite.position.set(0, 8.4, -4.2);
+      badge.sprite.scale.set(4.4, 1.35, 1);
+      built.root.add(badge.sprite);
+
+      this.gymInstances.push({
+        def,
+        pos: new THREE.Vector3(def.position.x, y, def.position.z),
+        battleRing: built.battleRing,
+        badgeSprite: badge.sprite,
+        badgeCanvas: badge.canvas,
+        badgeTexture: badge.texture,
+      });
+      this.gymStages.set(def.id, -1);
+    }
+  }
+
+  private refreshGymSigns(): void {
+    for (const g of this.gymInstances) {
+      const cleared = this.clearedGyms.has(g.def.id);
+      const battling = this.activeGymId === g.def.id;
+      const hexStr = `#${g.def.colorHex.toString(16).padStart(6, '0')}`;
+      drawBadgeCanvas(g.badgeCanvas, {
+        topLabel: `GYM · ${g.def.specialty.toUpperCase()}`,
+        mainLabel: `Leader ${g.def.leaderName}`,
+        accentHex: cleared ? '#34d399' : hexStr,
+        badgeText: cleared ? 'CLEARED' : battling ? 'IN BATTLE' : '[B] Duel',
+      });
+      g.badgeTexture.needsUpdate = true;
+    }
+  }
+
+  private buildLandscape(): void {
+    const size = WORLD_RADIUS * 2.4;
+    const segs = 196;
+    const geo = new THREE.PlaneGeometry(size, size, segs, segs);
+    geo.rotateX(-Math.PI / 2);
+
+    const posAttr = geo.attributes.position;
+    const colors = new Float32Array(posAttr.count * 3);
+
+    const cPlazaStone = new THREE.Color(0xaab2bf);
+    const cAvenue = new THREE.Color(0x8c94a3);
+    const cCobble = new THREE.Color(0x707887);
+    const cVerdant = new THREE.Color(0x4b9944);
+    const cMeadow = new THREE.Color(0x69ab43);
+    const cQuarry = new THREE.Color(0x966041);
+    const cQuarryRock = new THREE.Color(0x6e7b8a);
+    const cCanalQuay = new THREE.Color(0xcab688);
+    const cShadowAlley = new THREE.Color(0x475569);
+    const cHighlands = new THREE.Color(0x67758a);
+
+    for (let i = 0; i < posAttr.count; i++) {
+      const x = posAttr.getX(i);
+      const z = posAttr.getZ(i);
+      const y = groundHeightAt(x, z);
+      posAttr.setY(i, y);
+
+      const biome = biomeAt(x, z);
+      const plazaDist = Math.hypot(x, z + 12);
+      const ringDist = Math.hypot(x, z + 8);
+      const onBoulevard =
+        Math.abs(x) < 10 ||
+        Math.abs(z + 12) < 9 ||
+        Math.abs(ringDist - 54) < 5.5 ||
+        Math.abs(ringDist - 112) < 5.5;
+
+      if (biome === 'wild_zone_verdant') {
+        _color.copy(cVerdant);
+      } else if (biome === 'wild_zone_meadow') {
+        _color.copy(cMeadow);
+      } else if (biome === 'wild_zone_quarry') {
+        _color.copy(cQuarry).lerp(cQuarryRock, Math.min(1, Math.max(0, y / 6)));
+      } else if (biome === 'wild_zone_canal') {
+        _color.copy(y < 0.2 ? cCanalQuay : cAvenue);
+      } else if (biome === 'wild_zone_shadow') {
+        _color.copy(cShadowAlley);
+      } else if (biome === 'wild_zone_highlands') {
+        _color.copy(cHighlands).lerp(cQuarryRock, Math.min(1, Math.max(0, y / 7)));
+      } else {
+        _color.copy(plazaDist < 26 ? cPlazaStone : onBoulevard ? cAvenue : cCobble);
+      }
+
+      const shade = 0.92 + Math.sin(x * 0.14) * Math.cos(z * 0.14) * 0.08;
+      colors[i * 3] = _color.r * shade;
+      colors[i * 3 + 1] = _color.g * shade;
+      colors[i * 3 + 2] = _color.b * shade;
+    }
+
+    geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    geo.computeVertexNormals();
+
+    const terrainMat = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      map: getCobbleTexture(),
+      roughness: 0.88,
+      metalness: 0.05,
+      bumpMap: getStoneBumpTexture(),
+      bumpScale: 0.045,
+    });
+    const terrainMesh = new THREE.Mesh(geo, terrainMat);
+    terrainMesh.receiveShadow = true;
+    this.scene.add(terrainMesh);
+
+    // Grand Centrico Plaza Stone Emblem Ring, Z-A Circular Mosaic Medallions & Avenue Sidewalk Curbs
+    const curbMat = new THREE.MeshStandardMaterial({ color: 0xcbd5e1, roughness: 0.72, metalness: 0.1 });
+    const innerRingCurb = new THREE.Mesh(new THREE.RingGeometry(24.5, 26.2, 48), curbMat);
+    innerRingCurb.rotation.x = -Math.PI / 2;
+    innerRingCurb.position.set(0, groundHeightAt(0, -12) + 0.05, -12);
+    const outerBoulevardLine = new THREE.Mesh(new THREE.RingGeometry(53.4, 54.6, 72), curbMat);
+    outerBoulevardLine.rotation.x = -Math.PI / 2;
+    outerBoulevardLine.position.set(0, 0.08, -8);
+    this.scene.add(innerRingCurb, outerBoulevardLine);
+
+    // Circular Lumiose Stone Mosaic Inlays along South Avenue & Centrico Plaza (matching Reference 1)
+    const mosaicRimMat = new THREE.MeshStandardMaterial({ color: 0xb6ab96, roughness: 0.76 });
+    const mosaicDarkMat = new THREE.MeshStandardMaterial({ color: 0x646e7d, roughness: 0.78 });
+    for (const mz of [24, -12]) {
+      const mOuter = new THREE.Mesh(new THREE.RingGeometry(5.6, 6.2, 32), mosaicDarkMat);
+      mOuter.rotation.x = -Math.PI / 2;
+      mOuter.position.set(0, groundHeightAt(0, mz) + 0.04, mz);
+      const mInner = new THREE.Mesh(new THREE.RingGeometry(2.6, 3.0, 24), mosaicRimMat);
+      mInner.rotation.x = -Math.PI / 2;
+      mInner.position.set(0, groundHeightAt(0, mz) + 0.045, mz);
+      this.scene.add(mOuter, mInner);
+      for (let s = 0; s < 4; s++) {
+        const satAngle = (s * Math.PI) / 2 + Math.PI / 4;
+        const sub = new THREE.Mesh(new THREE.RingGeometry(1.1, 1.45, 20), mosaicDarkMat);
+        sub.rotation.x = -Math.PI / 2;
+        sub.position.set(
+          Math.cos(satAngle) * 4.25,
+          groundHeightAt(0, mz) + 0.045,
+          mz + Math.sin(satAngle) * 4.25,
+        );
+        this.scene.add(sub);
+      }
+    }
+
+    // Seine Canal Water Plane + Stone Quayside Rim + Twin Arched Canal Bridges (Wild Zone 3: -74, -56)
+    const waterGeo = new THREE.CircleGeometry(28, 36);
+    waterGeo.rotateX(-Math.PI / 2);
+    const waterMat = new THREE.MeshStandardMaterial({
+      color: 0x0ea5e9,
+      roughness: 0.12,
+      metalness: 0.4,
+      transparent: true,
+      opacity: 0.82,
+    });
+    const water = new THREE.Mesh(waterGeo, waterMat);
+    water.position.set(-74, WATER_LEVEL, -56);
+    this.scene.add(water);
+
+    const bridgeMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, roughness: 0.75 });
+    for (let b = 0; b < 2; b++) {
+      const bridge = new THREE.Group();
+      const deck = new THREE.Mesh(new THREE.BoxGeometry(5.2, 0.6, 22), bridgeMat);
+      deck.position.y = 0.2;
+      const railL = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.9, 22), curbMat);
+      railL.position.set(-2.45, 0.85, 0);
+      const railR = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.9, 22), curbMat);
+      railR.position.set(2.45, 0.85, 0);
+      bridge.add(deck, railL, railR);
+      bridge.position.set(-74, WATER_LEVEL + 0.85, -56);
+      bridge.rotation.y = b === 0 ? 0.35 : Math.PI / 2 + 0.35;
+      this.scene.add(bridge);
+    }
+
+    // Holographic Wild Zone Barrier Rings
+    for (const wz of LUMIOSE_WILD_ZONES) {
+      const ring = buildWildZoneRing(wz.radius, wz.ringColor);
+      ring.position.set(wz.center.x, groundHeightAt(wz.center.x, wz.center.z), wz.center.z);
+      this.scene.add(ring);
+      this.wildZoneRings.push(ring);
+    }
+
+    // Lumiose Parisian Haussmann Townhouses across 3 Rings (Inner Plaza, Mid Ring Blvd, Outer District)
+    const bldgCapacity = 78;
+    const facadeGeo = new THREE.BoxGeometry(10.6, 13.5, 10.6);
+    facadeGeo.translate(0, 6.75, 0);
+    const facadeMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: getFacadeTexture(),
+      roughness: 0.76,
+      metalness: 0.08,
+    });
+    const roofsGeo = new THREE.CylinderGeometry(4.4, 7.6, 3.6, 4);
+    roofsGeo.rotateY(Math.PI / 4);
+    roofsGeo.translate(0, 15.3, 0);
+    const roofsMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: getRoofTileTexture(),
+      roughness: 0.62,
+      metalness: 0.25,
+    });
+    const chimneyGeo = new THREE.BoxGeometry(1.1, 2.2, 1.1);
+    chimneyGeo.translate(2.2, 17.2, 1.8);
+    const chimneyMat = new THREE.MeshStandardMaterial({ color: 0xc2b29b, roughness: 0.85 });
+
+    const facades = new THREE.InstancedMesh(facadeGeo, facadeMat, bldgCapacity);
+    const roofs = new THREE.InstancedMesh(roofsGeo, roofsMat, bldgCapacity);
+    const chimneys = new THREE.InstancedMesh(chimneyGeo, chimneyMat, bldgCapacity);
+    facades.castShadow = !this.isSoftwareGl;
+    facades.receiveShadow = true;
+    roofs.castShadow = !this.isSoftwareGl;
+
+    const cWallTints = [new THREE.Color(0xffffff), new THREE.Color(0xf7efe0), new THREE.Color(0xeee5d5)];
+    const cRoofTint1 = new THREE.Color(0x3b4d66);
+    const cRoofTint2 = new THREE.Color(0x284359);
+    const ringConfigs = [
+      { radius: 38, candidates: 36 },
+      { radius: 84, candidates: 52 },
+      { radius: 138, candidates: 64 },
+    ];
+    let bldgCount = 0;
+
+    for (let ringIdx = 0; ringIdx < ringConfigs.length && bldgCount < bldgCapacity; ringIdx++) {
+      const { radius: baseRadius, candidates } = ringConfigs[ringIdx];
+      for (let i = 0; i < candidates && bldgCount < bldgCapacity; i++) {
+        const ang = (i / candidates) * Math.PI * 2 + ringIdx * 0.12;
+        const bx = Math.cos(ang) * baseRadius;
+        const bz = Math.sin(ang) * baseRadius - 8;
+
+        // Keep avenues & Ring Blvd clear
+        if (Math.abs(bx) < 16.5 || Math.abs(bz + 12) < 15.5) continue;
+        const rDist = Math.hypot(bx, bz + 8);
+        if (Math.abs(rDist - 54) < 10.5 || Math.abs(rDist - 112) < 10.5) continue;
+        if (Math.hypot(bx, bz + 12) < 25) continue;
+        if (Math.hypot(bx - SPAWN_POS.x, bz - SPAWN_POS.z) < 18) continue;
+
+        let blocked = false;
+        for (const wz of LUMIOSE_WILD_ZONES) {
+          if (Math.hypot(bx - wz.center.x, bz - wz.center.z) < wz.radius + 9) {
+            blocked = true;
+            break;
+          }
+        }
+        for (const pc of LUMIOSE_POKE_CENTERS) {
+          if (Math.hypot(bx - pc.x, bz - pc.z) < 16) {
+            blocked = true;
+            break;
+          }
+        }
+        for (const gym of LUMIOSE_GYMS) {
+          if (Math.hypot(bx - gym.position.x, bz - gym.position.z) < 19) {
+            blocked = true;
+            break;
+          }
+        }
+        for (const col of this.buildingColliders) {
+          if (Math.hypot(bx - col.x, bz - col.z) < 16) {
+            blocked = true;
+            break;
+          }
+        }
+        if (blocked) continue;
+
+        const by = groundHeightAt(bx, bz);
+        const heightScale = 0.85 + ((bldgCount * 31) % 10) * 0.055;
+        const yawAngle = Math.atan2(-bx, -bz - 12);
+        _dummy.position.set(bx, by - 0.35, bz);
+        _dummy.rotation.set(0, yawAngle, 0);
+        _dummy.scale.set(1, heightScale, 1);
+        _dummy.updateMatrix();
+        facades.setMatrixAt(bldgCount, _dummy.matrix);
+        facades.setColorAt(bldgCount, cWallTints[bldgCount % cWallTints.length]);
+        roofs.setMatrixAt(bldgCount, _dummy.matrix);
+        roofs.setColorAt(bldgCount, bldgCount % 2 === 0 ? cRoofTint1 : cRoofTint2);
+        chimneys.setMatrixAt(bldgCount, _dummy.matrix);
+
+        this.buildingColliders.push({ x: bx, z: bz, radius: 7.0 });
+        bldgCount++;
+      }
+    }
+    facades.count = bldgCount;
+    roofs.count = bldgCount;
+    chimneys.count = bldgCount;
+    facades.instanceMatrix.needsUpdate = true;
+    roofs.instanceMatrix.needsUpdate = true;
+    chimneys.instanceMatrix.needsUpdate = true;
+    if (facades.instanceColor) facades.instanceColor.needsUpdate = true;
+    if (roofs.instanceColor) roofs.instanceColor.needsUpdate = true;
+    facades.computeBoundingSphere();
+    roofs.computeBoundingSphere();
+    chimneys.computeBoundingSphere();
+    this.scene.add(facades, roofs, chimneys);
+
+    // Ornate Parisian Street Lamps along Grand Boulevards & Ring Road
+    const lampSpots: Array<{ x: number; z: number }> = [];
+    for (let d = -120; d <= 110; d += 22) {
+      if (Math.abs(d + 12) > 18) {
+        lampSpots.push({ x: -10.2, z: d }, { x: 10.2, z: d });
+      }
+      if (Math.abs(d) > 18) {
+        lampSpots.push({ x: d, z: -21.5 }, { x: d, z: -2.5 });
+      }
+    }
+    for (let i = 0; i < 16; i++) {
+      const a = (i / 16) * Math.PI * 2;
+      lampSpots.push({ x: Math.cos(a) * 48, z: Math.sin(a) * 48 - 8 });
+    }
+    const lampPostGeo = new THREE.CylinderGeometry(0.11, 0.2, 4.4, 8);
+    lampPostGeo.translate(0, 2.2, 0);
+    const lampPostMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.45, metalness: 0.72 });
+    const lampBulbGeo = new THREE.SphereGeometry(0.32, 10, 8);
+    lampBulbGeo.translate(0, 4.65, 0);
+    const lampBulbMat = new THREE.MeshStandardMaterial({
+      color: 0xfef3c7,
+      emissive: new THREE.Color(0xfbbf24),
+      emissiveIntensity: 1.35,
+      roughness: 0.15,
+    });
+    const lampPosts = new THREE.InstancedMesh(lampPostGeo, lampPostMat, lampSpots.length);
+    const lampBulbs = new THREE.InstancedMesh(lampBulbGeo, lampBulbMat, lampSpots.length);
+    let lampCount = 0;
+    for (const lp of lampSpots) {
+      if (Math.hypot(lp.x - SPAWN_POS.x, lp.z - SPAWN_POS.z) < 12) continue;
+      if (Math.abs(lp.x) < 9.2 || Math.abs(lp.z + 12) < 9.2) continue;
+      let ok = true;
+      for (const col of this.buildingColliders) {
+        if (Math.hypot(lp.x - col.x, lp.z - col.z) < col.radius + 1.5) {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok) continue;
+      const ly = groundHeightAt(lp.x, lp.z);
+      _dummy.position.set(lp.x, ly, lp.z);
+      _dummy.rotation.set(0, 0, 0);
+      _dummy.scale.setScalar(1);
+      _dummy.updateMatrix();
+      lampPosts.setMatrixAt(lampCount, _dummy.matrix);
+      lampBulbs.setMatrixAt(lampCount, _dummy.matrix);
+      lampCount++;
+    }
+    lampPosts.count = lampCount;
+    lampBulbs.count = lampCount;
+    lampPosts.instanceMatrix.needsUpdate = true;
+    lampBulbs.instanceMatrix.needsUpdate = true;
+    this.scene.add(lampPosts, lampBulbs);
+
+    // Blooming Boulevard Planters & Stone Benches
+    const planterCap = 48;
+    const planterBoxGeo = new THREE.BoxGeometry(2.2, 0.55, 1.0);
+    planterBoxGeo.translate(0, 0.275, 0);
+    const planterBoxMat = new THREE.MeshStandardMaterial({ color: 0xd6d3d1, roughness: 0.85 });
+    const flowerGeo = new THREE.DodecahedronGeometry(0.45, 0);
+    flowerGeo.translate(0, 0.75, 0);
+    const flowerMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.75 });
+    const planterBoxes = new THREE.InstancedMesh(planterBoxGeo, planterBoxMat, planterCap);
+    const planterFlowers = new THREE.InstancedMesh(flowerGeo, flowerMat, planterCap);
+    const flowerPalette = [new THREE.Color(0xf43f5e), new THREE.Color(0xfacc15), new THREE.Color(0xec4899), new THREE.Color(0x38bdf8)];
+    let planterCount = 0;
+    for (let i = 0; i < 64 && planterCount < planterCap; i++) {
+      const ang = (i / 64) * Math.PI * 2;
+      const rad = i % 2 === 0 ? 27.5 : 49.5;
+      const px = Math.cos(ang) * rad;
+      const pz = Math.sin(ang) * rad - 10;
+      if (Math.abs(px) < 11.5 || Math.abs(pz + 12) < 10.5) continue;
+      let blocked = false;
+      for (const col of this.buildingColliders) {
+        if (Math.hypot(px - col.x, pz - col.z) < col.radius + 1.8) {
+          blocked = true;
+          break;
+        }
+      }
+      if (blocked) continue;
+      const py = groundHeightAt(px, pz);
+      _dummy.position.set(px, py, pz);
+      _dummy.rotation.set(0, -ang, 0);
+      _dummy.scale.setScalar(1);
+      _dummy.updateMatrix();
+      planterBoxes.setMatrixAt(planterCount, _dummy.matrix);
+      planterFlowers.setMatrixAt(planterCount, _dummy.matrix);
+      planterFlowers.setColorAt(planterCount, flowerPalette[planterCount % flowerPalette.length]);
+      planterCount++;
+    }
+    planterBoxes.count = planterCount;
+    planterFlowers.count = planterCount;
+    planterBoxes.instanceMatrix.needsUpdate = true;
+    planterFlowers.instanceMatrix.needsUpdate = true;
+    if (planterFlowers.instanceColor) planterFlowers.instanceColor.needsUpdate = true;
+    this.scene.add(planterBoxes, planterFlowers);
+
+    // Rich Multi-Tier Boulevard & Wild Zone Trees
+    const treeCount = 148;
+    const trunkGeo = new THREE.CylinderGeometry(0.24, 0.38, 3.1, 8);
+    trunkGeo.translate(0, 1.55, 0);
+    const trunkMat = new THREE.MeshStandardMaterial({ color: 0x6b4423, roughness: 0.92 });
+    const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, treeCount);
+    trunks.castShadow = !this.isSoftwareGl;
+
+    const c1 = new THREE.DodecahedronGeometry(1.75, 1);
+    c1.translate(0, 3.6, 0);
+    const c2 = new THREE.DodecahedronGeometry(1.32, 1);
+    c2.translate(0.65, 4.5, 0.3);
+    const c3 = new THREE.DodecahedronGeometry(1.22, 1);
+    c3.translate(-0.6, 4.75, -0.25);
+    const crownGeo = mergeGeometries([c1, c2, c3]) ?? c1;
+    const crownMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.82 });
+    const crowns = new THREE.InstancedMesh(crownGeo, crownMat, treeCount);
+    crowns.castShadow = !this.isSoftwareGl;
+
+    const cLeaves = [
+      new THREE.Color(0x2d6a3e),
+      new THREE.Color(0x3a8246),
+      new THREE.Color(0x4c964e),
+      new THREE.Color(0x6e8c32),
+    ];
+
+    let placed = 0;
+    for (let i = 0; i < 420 && placed < treeCount; i++) {
+      const ang = i * 2.39996;
+      const rad = 20 + ((i * 29.3) % (PLAYABLE_RADIUS - 16));
+      const tx = Math.cos(ang) * rad;
+      const tz = Math.sin(ang) * rad;
+
+      if (Math.abs(tx) < 13 || Math.abs(tz + 12) < 12) continue;
+      if (Math.hypot(tx, tz + 12) < 25) continue;
+      const ty = groundHeightAt(tx, tz);
+      if (ty < WATER_LEVEL + 0.6) continue;
+      const b = biomeAt(tx, tz);
+      if (b === 'wild_zone_quarry' || b === 'wild_zone_shadow') continue;
+
+      let blocked = false;
+      for (const col of this.buildingColliders) {
+        if (Math.hypot(tx - col.x, tz - col.z) < col.radius + 3.2) {
+          blocked = true;
+          break;
+        }
+      }
+      for (const pc of LUMIOSE_POKE_CENTERS) {
+        if (Math.hypot(tx - pc.x, tz - pc.z) < 11) {
+          blocked = true;
+          break;
+        }
+      }
+      for (const gym of LUMIOSE_GYMS) {
+        if (Math.hypot(tx - gym.position.x, tz - gym.position.z) < 13.5) {
+          blocked = true;
+          break;
+        }
+      }
+      if (blocked) continue;
+
+      const scale = 0.82 + ((i * 37) % 100) / 190;
+      _dummy.position.set(tx, ty - 0.1, tz);
+      _dummy.rotation.set(0, ang, 0);
+      _dummy.scale.setScalar(scale);
+      _dummy.updateMatrix();
+      trunks.setMatrixAt(placed, _dummy.matrix);
+      crowns.setMatrixAt(placed, _dummy.matrix);
+      crowns.setColorAt(placed, cLeaves[placed % cLeaves.length]);
+      placed++;
+    }
+    trunks.count = placed;
+    crowns.count = placed;
+    trunks.instanceMatrix.needsUpdate = true;
+    crowns.instanceMatrix.needsUpdate = true;
+    if (crowns.instanceColor) crowns.instanceColor.needsUpdate = true;
+    trunks.computeBoundingSphere();
+    crowns.computeBoundingSphere();
+    this.scene.add(trunks, crowns);
+
+    // Wild Zone Grass & Meadow Wildflower Tufts
+    const tuftCap = 220;
+    const tuftGeo = new THREE.ConeGeometry(0.45, 0.85, 5);
+    tuftGeo.translate(0, 0.42, 0);
+    const tuftMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.9 });
+    const tufts = new THREE.InstancedMesh(tuftGeo, tuftMat, tuftCap);
+    const tuftPalette = [new THREE.Color(0x4ade80), new THREE.Color(0x84cc16), new THREE.Color(0xfacc15), new THREE.Color(0xf472b6)];
+    let tuftCount = 0;
+    for (let i = 0; i < 420 && tuftCount < tuftCap; i++) {
+      const ang = i * 2.39996 + 0.5;
+      const rad = 26 + ((i * 31.7) % (PLAYABLE_RADIUS - 28));
+      const gx = Math.cos(ang) * rad;
+      const gz = Math.sin(ang) * rad;
+      const b = biomeAt(gx, gz);
+      if (b !== 'wild_zone_verdant' && b !== 'wild_zone_meadow' && b !== 'wild_zone_canal') continue;
+      const gy = groundHeightAt(gx, gz);
+      if (gy < WATER_LEVEL + 0.4) continue;
+      _dummy.position.set(gx, gy - 0.05, gz);
+      _dummy.rotation.set(0, ang, 0);
+      _dummy.scale.setScalar(0.75 + (i % 5) * 0.14);
+      _dummy.updateMatrix();
+      tufts.setMatrixAt(tuftCount, _dummy.matrix);
+      tufts.setColorAt(tuftCount, i % 7 === 0 ? tuftPalette[2 + (i % 2)] : tuftPalette[i % 2]);
+      tuftCount++;
+    }
+    tufts.count = tuftCount;
+    tufts.instanceMatrix.needsUpdate = true;
+    if (tufts.instanceColor) tufts.instanceColor.needsUpdate = true;
+    this.scene.add(tufts);
+
+    // Clipped Lumiose Boxwood Hedges, Park Benches, Cafe Tables & Cyan Z-A Royale Holo-Kiosks
+    const hedgeCap = 44;
+    const hedgeGeo = new THREE.BoxGeometry(5.2, 1.15, 1.15);
+    hedgeGeo.translate(0, 0.58, 0);
+    const hedgeMat = new THREE.MeshStandardMaterial({ color: 0x2d5a34, roughness: 0.88 });
+    const hedges = new THREE.InstancedMesh(hedgeGeo, hedgeMat, hedgeCap);
+    let hedgeCount = 0;
+    for (let d = -84; d <= 52 && hedgeCount < hedgeCap; d += 18) {
+      if (Math.abs(d + 12) < 16) continue;
+      for (const hx of [-11.8, 11.8]) {
+        if (hedgeCount >= hedgeCap) break;
+        if (Math.hypot(hx - SPAWN_POS.x, d - SPAWN_POS.z) < 11) continue;
+        const hy = groundHeightAt(hx, d);
+        _dummy.position.set(hx, hy, d);
+        _dummy.rotation.set(0, Math.PI / 2, 0);
+        _dummy.scale.setScalar(1);
+        _dummy.updateMatrix();
+        hedges.setMatrixAt(hedgeCount++, _dummy.matrix);
+      }
+    }
+    hedges.count = hedgeCount;
+    hedges.instanceMatrix.needsUpdate = true;
+    this.scene.add(hedges);
+
+    const benchWoodMat = new THREE.MeshStandardMaterial({ color: 0x5c3a21, roughness: 0.82 });
+    const ironMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.45, metalness: 0.65 });
+    const benchSeats = new THREE.InstancedMesh(new THREE.BoxGeometry(2.2, 0.14, 0.65), benchWoodMat, 24);
+    const benchBacks = new THREE.InstancedMesh(new THREE.BoxGeometry(2.2, 0.55, 0.12), ironMat, 24);
+    let benchCount = 0;
+    for (let d = -56; d <= 36 && benchCount < 24; d += 22) {
+      if (Math.abs(d + 12) < 15) continue;
+      for (const bx of [-10.4, 10.4]) {
+        if (benchCount >= 24) break;
+        const by = groundHeightAt(bx, d);
+        _dummy.position.set(bx, by + 0.48, d);
+        _dummy.rotation.set(0, bx < 0 ? Math.PI / 2 : -Math.PI / 2, 0);
+        _dummy.scale.setScalar(1);
+        _dummy.updateMatrix();
+        benchSeats.setMatrixAt(benchCount, _dummy.matrix);
+        _dummy.position.set(bx + (bx < 0 ? -0.25 : 0.25), by + 0.82, d);
+        _dummy.updateMatrix();
+        benchBacks.setMatrixAt(benchCount, _dummy.matrix);
+        benchCount++;
+      }
+    }
+    benchSeats.count = benchCount;
+    benchBacks.count = benchCount;
+    benchSeats.instanceMatrix.needsUpdate = true;
+    benchBacks.instanceMatrix.needsUpdate = true;
+    this.scene.add(benchSeats, benchBacks);
+
+    // Glowing Cyan Z-A Royale Holo-Kiosks along avenues & parks (Reference 2)
+    const kioskSpots = [
+      { x: -11.5, z: 30 },
+      { x: 11.5, z: -26 },
+      { x: -46, z: 22 },
+      { x: 52, z: -28 },
+    ];
+    const kioskBodyMat = new THREE.MeshStandardMaterial({ color: 0x134e4a, roughness: 0.4, metalness: 0.6 });
+    const kioskScreenMat = new THREE.MeshStandardMaterial({
+      color: 0x67e8f9,
+      emissive: new THREE.Color(0x06b6d4),
+      emissiveIntensity: 1.15,
+      roughness: 0.15,
+    });
+    for (const ks of kioskSpots) {
+      const ky = groundHeightAt(ks.x, ks.z);
+      const kiosk = new THREE.Group();
+      const pillar = new THREE.Mesh(new THREE.BoxGeometry(1.1, 3.3, 1.1), kioskBodyMat);
+      pillar.position.y = 1.65;
+      const screen = new THREE.Mesh(new THREE.BoxGeometry(1.18, 1.9, 0.9), kioskScreenMat);
+      screen.position.y = 1.95;
+      const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.75, 0.9, 0.35, 8), kioskBodyMat);
+      cap.position.y = 3.45;
+      kiosk.add(pillar, screen, cap);
+      kiosk.position.set(ks.x, ky, ks.z);
+      this.scene.add(kiosk);
+    }
+
+    // Quarry Basalt Spires & Distant Perimeter Skyline Towers + Crags
+    const rockGeo = new THREE.DodecahedronGeometry(5.2, 0);
+    const rockMat = new THREE.MeshStandardMaterial({
+      color: 0x525d6b,
+      roughness: 0.94,
+      metalness: 0.04,
+    });
+    const cliffCount = 72;
+    const cliffs = new THREE.InstancedMesh(rockGeo, rockMat, cliffCount);
+    for (let i = 0; i < cliffCount; i++) {
+      const ang = (i / cliffCount) * Math.PI * 2;
+      const rad = PLAYABLE_RADIUS + 12 + (i % 3) * 8;
+      const rx = Math.cos(ang) * rad;
+      const rz = Math.sin(ang) * rad;
+      const ry = groundHeightAt(rx, rz);
+      _dummy.position.set(rx, ry - 1.8, rz);
+      _dummy.rotation.set(i * 0.35, ang, i * 0.18);
+      _dummy.scale.set(2.4 + (i % 3) * 0.65, 2.5 + (i % 2) * 0.9, 2.4);
+      _dummy.updateMatrix();
+      cliffs.setMatrixAt(i, _dummy.matrix);
+    }
+    cliffs.instanceMatrix.needsUpdate = true;
+    cliffs.computeBoundingSphere();
+    this.scene.add(cliffs);
+
+    const skylineCount = 38;
+    const skylineGeo = new THREE.BoxGeometry(16, 42, 16);
+    skylineGeo.translate(0, 21, 0);
+    const skylineMat = new THREE.MeshStandardMaterial({
+      color: 0x94a8be,
+      map: getFacadeTexture(),
+      roughness: 0.85,
+      metalness: 0.15,
+    });
+    const skyline = new THREE.InstancedMesh(skylineGeo, skylineMat, skylineCount);
+    for (let i = 0; i < skylineCount; i++) {
+      const ang = (i / skylineCount) * Math.PI * 2;
+      const rad = WORLD_RADIUS - 14 + (i % 3) * 10;
+      const sx = Math.cos(ang) * rad;
+      const sz = Math.sin(ang) * rad;
+      const sy = groundHeightAt(sx, sz);
+      _dummy.position.set(sx, sy - 4, sz);
+      _dummy.rotation.set(0, ang, 0);
+      _dummy.scale.set(0.85 + (i % 3) * 0.25, 0.7 + ((i * 7) % 10) * 0.12, 0.85);
+      _dummy.updateMatrix();
+      skyline.setMatrixAt(i, _dummy.matrix);
+    }
+    skyline.instanceMatrix.needsUpdate = true;
+    this.scene.add(skyline);
+  }
+
+  private populateDestructibles(): void {
+    const spots: Array<{ x: number; z: number; kind: DestructibleKind }> = [
+      // Centrico Plaza & Avenue approaches
+      { x: -7.5, z: 22, kind: 'crystal_boulder' },
+      { x: 7.8, z: 20, kind: 'timber_crate' },
+      { x: -8.5, z: 6, kind: 'elemental_pod' },
+      { x: 9.0, z: -2, kind: 'crystal_boulder' },
+      { x: -13, z: -12, kind: 'timber_crate' },
+      { x: 14, z: -14, kind: 'crystal_boulder' },
+      // Wild Zone 1: Jaune Park
+      { x: -52, z: 26, kind: 'crystal_boulder' },
+      { x: -72, z: 40, kind: 'timber_crate' },
+      { x: -64, z: 20, kind: 'elemental_pod' },
+      { x: -78, z: 28, kind: 'crystal_boulder' },
+      // Wild Zone 2: Rouge Quarry
+      { x: 64, z: -38, kind: 'crystal_boulder' },
+      { x: 84, z: -48, kind: 'elemental_pod' },
+      { x: 74, z: -60, kind: 'crystal_boulder' },
+      { x: 90, z: -34, kind: 'timber_crate' },
+      // Wild Zone 3: Seine Canal
+      { x: -58, z: -44, kind: 'crystal_boulder' },
+      { x: -82, z: -64, kind: 'timber_crate' },
+      { x: -66, z: -70, kind: 'elemental_pod' },
+      { x: -90, z: -46, kind: 'crystal_boulder' },
+      // Wild Zone 4: Bleu Alley
+      { x: 56, z: 50, kind: 'crystal_boulder' },
+      { x: 76, z: 66, kind: 'elemental_pod' },
+      { x: 64, z: 72, kind: 'timber_crate' },
+      { x: 84, z: 50, kind: 'crystal_boulder' },
+      // Wild Zone 5: Lumiose Meadow
+      { x: 78, z: 12, kind: 'timber_crate' },
+      { x: 96, z: -2, kind: 'crystal_boulder' },
+      { x: 102, z: 16, kind: 'elemental_pod' },
+      // Wild Zone 6: Cobalt Peak
+      { x: -8, z: -98, kind: 'crystal_boulder' },
+      { x: -24, z: -116, kind: 'elemental_pod' },
+      { x: 6, z: -122, kind: 'crystal_boulder' },
+      { x: -16, z: -130, kind: 'timber_crate' },
+      // Outer Ring Boulevard caches
+      { x: 0, z: -56, kind: 'timber_crate' },
+      { x: -46, z: -4, kind: 'elemental_pod' },
+      { x: 46, z: 28, kind: 'crystal_boulder' },
+    ];
+
+    spots.forEach((spot, idx) => {
+      const built = buildDestructibleMesh(spot.kind);
+      const y = groundHeightAt(spot.x, spot.z);
+      built.root.position.set(spot.x, y, spot.z);
+      built.root.rotation.y = idx * 0.9;
+      this.scene.add(built.root);
+
+      const label =
+        spot.kind === 'crystal_boulder'
+          ? 'Mega Crystal Cluster'
+          : spot.kind === 'timber_crate'
+            ? 'Quasartico Supply Crate'
+            : 'Overcharged Holo-Pylon';
+
+      this.destructibles.push({
+        uid: `prop-${idx}`,
+        kind: spot.kind,
+        name: label,
+        hp: spot.kind === 'crystal_boulder' ? 70 : spot.kind === 'timber_crate' ? 44 : 32,
+        maxHp: spot.kind === 'crystal_boulder' ? 70 : spot.kind === 'timber_crate' ? 44 : 32,
+        root: built.root,
+        hitMeshes: built.hitMeshes,
+        coreMat: built.coreMat,
+        pos: new THREE.Vector3(spot.x, y, spot.z),
+        shakeTimer: 0,
+        respawnTimer: 0,
+        alive: true,
+      });
+    });
+  }
+
+  private populateInitialWilds(): void {
+    const curatedSpawns: Array<{ id: string; x: number; z: number; level: number; alpha?: boolean }> = [
+      // Centrico Plaza starter catches
+      { id: 'bulbasaur', x: -6.5, z: 16, level: 4 },
+      { id: 'squirtle', x: 7.5, z: 12, level: 4 },
+      { id: 'mimikyu', x: -14, z: -4, level: 5 },
+      { id: 'gardevoir', x: 14, z: -20, level: 6 },
+      { id: 'garchomp', x: 0, z: -46, level: 10, alpha: true },
+      // Wild Zone 1: Jaune Park
+      { id: 'greninja', x: -58, z: 32, level: 6 },
+      { id: 'umbreon', x: -72, z: 24, level: 6 },
+      { id: 'decidueye', x: -64, z: 46, level: 7 },
+      { id: 'bulbasaur', x: -80, z: 38, level: 5 },
+      { id: 'pikachu', x: -52, z: 42, level: 5 },
+      // Wild Zone 2: Rouge Quarry
+      { id: 'charizard', x: 70, z: -44, level: 8 },
+      { id: 'volcarona', x: 86, z: -52, level: 8 },
+      { id: 'tyranitar', x: 74, z: -64, level: 9 },
+      { id: 'cinderace', x: 92, z: -38, level: 7 },
+      { id: 'lucario', x: 64, z: -30, level: 7 },
+      // Wild Zone 3: Seine Canal
+      { id: 'gengar', x: -60, z: -46, level: 7 },
+      { id: 'zoroark', x: -88, z: -62, level: 8 },
+      { id: 'dragapult', x: -74, z: -74, level: 9 },
+      { id: 'squirtle', x: -62, z: -66, level: 6 },
+      { id: 'greninja', x: -88, z: -42, level: 7 },
+      // Wild Zone 4: Bleu Alley
+      { id: 'aegislash', x: 62, z: 54, level: 8 },
+      { id: 'metagross', x: 80, z: 64, level: 9 },
+      { id: 'scizor', x: 64, z: 70, level: 7 },
+      { id: 'corviknight', x: 82, z: 48, level: 8 },
+      { id: 'mimikyu', x: 54, z: 64, level: 7 },
+      // Wild Zone 5: Lumiose Meadow
+      { id: 'gardevoir', x: 82, z: 8, level: 7 },
+      { id: 'decidueye', x: 98, z: 16, level: 8 },
+      { id: 'pikachu', x: 90, z: -6, level: 6 },
+      { id: 'umbreon', x: 104, z: 4, level: 7 },
+      // Wild Zone 6: Cobalt Peak
+      { id: 'lucario', x: -10, z: -100, level: 8 },
+      { id: 'corviknight', x: -24, z: -112, level: 9 },
+      { id: 'tyranitar', x: 4, z: -120, level: 10 },
+      { id: 'dragapult', x: -12, z: -132, level: 11, alpha: true },
+      { id: 'metagross', x: -26, z: -126, level: 9 },
+    ];
+
+    curatedSpawns.forEach((s, idx) => {
+      this.spawnWildPokemon(s.id, s.x, s.z, s.level, Boolean(s.alpha), `wild-${idx}`);
+    });
+  }
+
+  private spawnWildPokemon(
+    speciesId: string,
+    x: number,
+    z: number,
+    level: number,
+    isAlpha = false,
+    uid?: string,
+    opts?: { isGymPokemon?: boolean; gymId?: string; engaged?: boolean },
+  ): WildEntity {
+    const species = getSpeciesById(speciesId);
+    const isGym = Boolean(opts?.isGymPokemon);
+    const built = buildPokemonMesh(species, { isAlpha: isAlpha || isGym });
+    const y = groundHeightAt(x, z);
+    built.root.position.set(x, y, z);
+
+    const ringGeo = new THREE.RingGeometry(0.95, 1.35, 24);
+    ringGeo.rotateX(-Math.PI / 2);
+    const ringMat = new THREE.MeshBasicMaterial({
+      color: 0xef4444,
+      transparent: true,
+      opacity: 0,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const telegraphRing = new THREE.Mesh(ringGeo, ringMat);
+    telegraphRing.position.y = 0.06;
+    built.root.add(telegraphRing);
+
+    const scale = 1 + (level - 1) * 0.12;
+    const maxHp = Math.round(species.baseHp * scale * (isAlpha ? 1.75 : isGym ? 1.45 : 1.0));
+    const engaged = Boolean(opts?.engaged);
+
+    const badge = createFloatingBadgeSprite({
+      topLabel: isGym ? `Lv.${level} · GYM` : isAlpha ? `Lv.${level} · ALPHA` : `Lv.${level}`,
+      mainLabel: species.name,
+      hpRatio: 1,
+      accentHex: engaged ? '#f43f5e' : isGym ? '#facc15' : TYPE_COLORS[species.types[0]],
+      badgeText: engaged ? 'BATTLE' : undefined,
+    });
+    badge.sprite.position.set(0, 2.25 * species.scale * (isAlpha || isGym ? 1.25 : 1), 0);
+    built.root.add(badge.sprite);
+
+    this.scene.add(built.root);
+
+    const entity: WildEntity = {
+      uid: uid ?? `${speciesId}-${Date.now()}-${Math.random()}`,
+      species,
+      level,
+      hp: maxHp,
+      maxHp,
+      isAlpha,
+      isGymPokemon: isGym,
+      gymId: opts?.gymId ?? null,
+      engaged,
+      root: built.root,
+      bodyGroup: built.bodyGroup,
+      hitMeshes: built.hitMeshes,
+      telegraphRing,
+      badgeSprite: badge.sprite,
+      badgeCanvas: badge.canvas,
+      badgeTexture: badge.texture,
+      pos: new THREE.Vector3(x, y, z),
+      vel: new THREE.Vector3(),
+      yaw: Math.random() * Math.PI * 2,
+      state: 'roam',
+      stateTimer: 1 + Math.random() * 2,
+      aiCooldown: 1.4 + Math.random() * 1.4,
+      hitFlashTimer: 0,
+      roamTarget: new THREE.Vector3(x + (Math.random() - 0.5) * 14, y, z + (Math.random() - 0.5) * 14),
+      orbitDir: Math.random() > 0.5 ? 1 : -1,
+    };
+
+    this.wilds.push(entity);
+    return entity;
+  }
+
+  private refreshWildBadge(w: WildEntity): void {
+    const isCasting = w.state === 'windup';
+    const castMove = isCasting ? w.species.moves[0].name.toUpperCase() : undefined;
+    drawBadgeCanvas(w.badgeCanvas, {
+      topLabel: w.isGymPokemon
+        ? `Lv.${w.level} · GYM`
+        : w.isAlpha
+          ? `Lv.${w.level} · ALPHA`
+          : `Lv.${w.level}`,
+      mainLabel: w.species.name,
+      hpRatio: w.hp / Math.max(1, w.maxHp),
+      accentHex: w.engaged ? '#f43f5e' : w.isGymPokemon ? '#facc15' : TYPE_COLORS[w.species.types[0]],
+      badgeText: w.engaged ? 'BATTLE' : undefined,
+      castLabel: castMove,
+      castBgHex: '#dc2626',
+    });
+    w.badgeTexture.needsUpdate = true;
+  }
+
+  private engageWildPokemon(w: WildEntity): void {
+    if (w.engaged) return;
+    w.engaged = true;
+    w.aiCooldown = 1.1;
+    this.refreshWildBadge(w);
+    this.pushEvent(`Battle started vs Lv.${w.level} ${w.species.name}!`, 'damage');
+  }
+
+  private rebuildPartnerMesh(): void {
+    if (this.partnerMesh) {
+      this.scene.remove(this.partnerMesh.root);
+    }
+    this.partnerMegaHalo = null;
+    this.partnerMegaRing = null;
+    this.partnerCastBadge = null;
+
+    const active = this.party[this.activePartyIndex];
+    if (!active) return;
+    const sp = getSpeciesById(active.speciesId);
+    this.partnerMesh = buildPokemonMesh(sp, { isPartner: true });
+    this.partnerMesh.root.position.copy(this.partnerPos);
+    this.partnerMesh.root.visible = !this.partnerRecalled;
+
+    const megaRing = new THREE.Mesh(
+      new THREE.TorusGeometry(0.92 * sp.scale, 0.065, 8, 28),
+      new THREE.MeshBasicMaterial({
+        color: sp.megaColor,
+        transparent: true,
+        opacity: 0.85,
+        depthWrite: false,
+      }),
+    );
+    megaRing.rotation.x = Math.PI / 2;
+    megaRing.position.y = 0.14;
+    megaRing.visible = this.isMegaActive;
+    this.partnerMesh.root.add(megaRing);
+    this.partnerMegaRing = megaRing;
+
+    const megaHalo = new THREE.Mesh(
+      new THREE.OctahedronGeometry(0.24, 0),
+      new THREE.MeshBasicMaterial({
+        color: sp.megaColor,
+        transparent: true,
+        opacity: 0.92,
+      }),
+    );
+    megaHalo.position.y = 2.05 * sp.scale;
+    megaHalo.visible = this.isMegaActive;
+    this.partnerMesh.root.add(megaHalo);
+    this.partnerMegaHalo = megaHalo;
+
+    const castBadge = createFloatingBadgeSprite({
+      topLabel: `Lv.${active.level}`,
+      mainLabel: active.nickname,
+      accentHex: '#38bdf8',
+      castLabel: 'READY',
+      castBgHex: '#0284c7',
+    });
+    castBadge.sprite.position.set(0, 2.32 * sp.scale, 0);
+    castBadge.sprite.scale.set(1.95, 0.62, 1);
+    castBadge.sprite.visible = false;
+    this.partnerMesh.root.add(castBadge.sprite);
+    this.partnerCastBadge = castBadge;
+
+    this.scene.add(this.partnerMesh.root);
+  }
+
+  public startNewGame(starterId: string): void {
+    this.starterId = starterId;
+    this.resetRunState(starterId, 'playing');
+    this.pushEvent(`${getSpeciesById(starterId).name} joins your Lumiose expedition!`, 'level');
+    this.emitHudSnapshot();
+  }
+
+  public resetRunState(starterId: string, nextPhase: GamePhase): void {
+    this.phase = nextPhase;
+    this.starterId = starterId;
+    document.body.dataset.state =
+      nextPhase === 'victory' || nextPhase === 'gameover' ? 'gameover' : nextPhase;
+
+    this.heldKeys.clear();
+    this.justPressed.clear();
+    this.elapsedSeconds = 0;
+    this.weatherTimer = 42;
+    this.weatherSystem.setWeather('clear');
+    this.hitstopTimer = 0;
+    this.trauma = 0;
+    this.outcomeReason = '';
+
+    this.playerPos.set(SPAWN_POS.x, groundHeightAt(SPAWN_POS.x, SPAWN_POS.z), SPAWN_POS.z);
+    this.playerVel.set(0, 0, 0);
+    this.yaw = 0;
+    this.trainerYaw = Math.PI;
+    this.pitch = -0.18;
+    this.onGround = true;
+
+    this.trainerMesh.root.visible = nextPhase !== 'title';
+    this.trainerMesh.root.position.copy(this.playerPos);
+    this.trainerMesh.root.rotation.y = this.trainerYaw;
+
+    const starter = createPartyPokemon(starterId, 5, 'clear', 'starter-1');
+    this.party = [starter];
+    this.activePartyIndex = 0;
+    this.pokedexCaught = new Set([starterId]);
+    this.balls = { poke: 18, great: 6, ultra: 3 };
+    this.berries = 4;
+    this.selectedBall = 'poke';
+    this.megaCharge = 55;
+    this.isMegaActive = false;
+    this.megaTimer = 0;
+    this.moveCds = [0, 0, 0, 0];
+    this.dodgeCd = 0;
+    this.guardTimer = 0;
+    this.partnerDashTimer = 0;
+    this.partnerDashOffset.set(0, 0, 0);
+    this.zaPoints = 0;
+    this.zaRank = 'Z';
+    this.royaleWins = 0;
+    this.rankAVictoryTriggered = false;
+    this.badges = new Set();
+    this.quests = createInitialQuests();
+    this.clearedGyms = new Set();
+    this.activeGymId = null;
+    for (const g of LUMIOSE_GYMS) this.gymStages.set(g.id, -1);
+    this.refreshGymSigns();
+    this.nearbyPrompt = null;
+    this.nurseJoyCenterName = null;
+    this.vsBanner = null;
+    this.vsBannerTimer = 0;
+    this.alertLevel = 'none';
+    this.partnerRecalled = false;
+    this.partnerCastLabel = null;
+    this.partnerCastTimer = 0;
+
+    this.stats = {
+      caughtCount: 1,
+      defeatedCount: 0,
+      propsDestroyed: 0,
+      alphaDefeated: false,
+      elapsedSeconds: 0,
+    };
+
+    this.partnerPos.set(this.playerPos.x - 1.6, this.playerPos.y, this.playerPos.z - 2.0);
+    this.partnerPos.y = groundHeightAt(this.partnerPos.x, this.partnerPos.z);
+    this.rebuildPartnerMesh();
+
+    for (const prop of this.destructibles) {
+      prop.alive = true;
+      prop.hp = prop.maxHp;
+      prop.root.visible = true;
+      prop.root.scale.setScalar(1);
+    }
+
+    for (const w of this.wilds) {
+      this.scene.remove(w.root);
+    }
+    this.wilds = [];
+    this.populateInitialWilds();
+    this.emitHudSnapshot();
+  }
+
+  public setPhase(nextPhase: GamePhase): void {
+    this.phase = nextPhase;
+    document.body.dataset.state =
+      nextPhase === 'victory' || nextPhase === 'gameover' ? 'gameover' : nextPhase;
+    if (nextPhase !== 'playing') {
+      this.heldKeys.clear();
+      this.justPressed.clear();
+      document.exitPointerLock?.();
+    }
+    this.trainerMesh.root.visible = nextPhase !== 'title';
+    this.emitHudSnapshot();
+  }
+
+  public cycleWeather(): void {
+    const next = nextWeatherInCycle(this.weatherSystem.currentWeather);
+    this.weatherSystem.setWeather(next);
+    this.weatherTimer = 42;
+    this.pushEvent(`Weather shifted: ${WEATHER_LABELS[next]}`, 'weather');
+    if (next === 'thunderstorm') soundEngine.playThunder();
+    this.emitHudSnapshot();
+  }
+
+  public selectBall(ball: BallType): void {
+    this.selectedBall = ball;
+    this.emitHudSnapshot();
+  }
+
+  public cycleBall(): void {
+    const order: BallType[] = ['poke', 'great', 'ultra'];
+    const idx = order.indexOf(this.selectedBall);
+    this.selectedBall = order[(idx + 1) % order.length];
+    this.pushEvent(`Equipped ${BALL_LABELS[this.selectedBall]}`, 'loot');
+    this.emitHudSnapshot();
+  }
+
+  public switchPartner(index: number): void {
+    if (index < 0 || index >= this.party.length) return;
+    if (this.party[index].hp <= 0) return;
+    this.activePartyIndex = index;
+    this.isMegaActive = false;
+    this.megaTimer = 0;
+    this.moveCds = [0, 0, 0, 0];
+    this.rebuildPartnerMesh();
+    this.pushEvent(`Go, ${this.party[index].nickname}!`, 'level');
+    this.emitHudSnapshot();
+  }
+
+  public useBerry(): void {
+    if (this.phase !== 'playing' || this.nurseJoyCenterName) return;
+    if (this.berries <= 0) return;
+    const active = this.party[this.activePartyIndex];
+    if (!active || active.hp >= active.maxHp) return;
+    this.berries -= 1;
+    const heal = Math.round(active.maxHp * 0.45);
+    active.hp = Math.min(active.maxHp, active.hp + heal);
+    soundEngine.playLevelUp();
+    this.pushEvent(`Berry healed ${active.nickname} (+${heal} HP)`, 'loot');
+    this.emitHudSnapshot();
+  }
+
+  public triggerMegaEvolve(): void {
+    if (this.phase !== 'playing' || this.nurseJoyCenterName) return;
+    if (this.isMegaActive || this.megaCharge < 100) return;
+    const active = this.party[this.activePartyIndex];
+    if (!active || active.hp <= 0) return;
+    const sp = getSpeciesById(active.speciesId);
+
+    this.isMegaActive = true;
+    this.megaTimer = 18;
+    this.megaCharge = 0;
+    this.moveCds = [0, 0, 0, 0];
+    active.hp = Math.min(active.maxHp, active.hp + Math.round(active.maxHp * 0.25));
+
+    if (this.partnerMegaRing) this.partnerMegaRing.visible = true;
+    if (this.partnerMegaHalo) this.partnerMegaHalo.visible = true;
+
+    this.spawnBurst(this.partnerPos, sp.megaColor, 26, 9);
+    soundEngine.playMegaEvolve();
+    this.hitstopTimer = 0.05;
+    this.trauma = Math.min(1, this.trauma + 0.35);
+    this.pushEvent(`MEGA EVOLUTION: ${sp.megaTitle}!`, 'mega');
+    this.emitHudSnapshot();
+  }
+
+  public toggleRecallPartner(): void {
+    if (this.phase !== 'playing' || this.nurseJoyCenterName) return;
+    const active = this.party[this.activePartyIndex];
+    if (!active) return;
+    this.partnerRecalled = !this.partnerRecalled;
+    if (this.partnerMesh) {
+      this.partnerMesh.root.visible = !this.partnerRecalled;
+    }
+    this.spawnBurst(this.partnerPos, this.partnerRecalled ? 0x38bdf8 : 0x34d399, 10, 4);
+    soundEngine.playBallThrow();
+    this.pushEvent(
+      this.partnerRecalled ? `Returned ${active.nickname} to Poké Ball.` : `Go! ${active.nickname}!`,
+      'loot',
+    );
+    this.emitHudSnapshot();
+  }
+
+  public closeNurseJoy(): void {
+    this.nurseJoyCenterName = null;
+    this.emitHudSnapshot();
+  }
+
+  public nurseJoyHeal(): void {
+    this.healAtPokemonCenter(this.nurseJoyCenterName ?? 'Lumiose Pokémon Center');
+  }
+
+  public nurseJoyRestock(): void {
+    this.balls.poke = Math.max(this.balls.poke + 6, 20);
+    this.balls.great = Math.max(this.balls.great + 2, 6);
+    this.balls.ultra = Math.max(this.balls.ultra + 1, 3);
+    this.berries = Math.max(this.berries + 2, 5);
+    soundEngine.playLevelUp();
+    this.pushEvent('Nurse Joy restocked your Poké Balls & Oran Berries!', 'quest');
+    this.emitHudSnapshot();
+  }
+
+  public triggerNearbyInteraction(): void {
+    if (this.phase !== 'playing' || !this.nearbyPrompt) return;
+
+    if (this.nearbyPrompt.kind === 'pokemon_center') {
+      if (this.nurseJoyCenterName) {
+        this.closeNurseJoy();
+      } else {
+        this.heldKeys.clear();
+        this.justPressed.clear();
+        document.exitPointerLock?.();
+        this.nurseJoyCenterName = this.nearbyPrompt.title;
+        soundEngine.playCenterHeal();
+        this.emitHudSnapshot();
+      }
+    } else if (this.nearbyPrompt.kind === 'gym') {
+      this.startGymBattle(this.nearbyPrompt.id);
+    } else if (this.nearbyPrompt.kind === 'wild_challenge') {
+      const target = this.wilds.find((w) => w.uid === this.nearbyPrompt?.id);
+      if (target && !target.engaged) {
+        this.engageWildPokemon(target);
+        this.vsBanner = {
+          opponentName: `Lv.${target.level} ${target.species.name}`,
+          trainerLabel: target.isAlpha ? 'ALPHA ENCOUNTER' : 'WILD DUEL',
+          accentHex: '#38bdf8',
+        };
+        this.vsBannerTimer = 1.45;
+        soundEngine.playTelegraph();
+        this.emitHudSnapshot();
+      }
+    }
+  }
+
+  public healAtPokemonCenter(centerName = 'Lumiose Pokémon Center'): void {
+    for (const mon of this.party) {
+      mon.hp = mon.maxHp;
+    }
+    this.balls.poke = Math.max(this.balls.poke, 15);
+    this.balls.great = Math.max(this.balls.great, 5);
+    this.balls.ultra = Math.max(this.balls.ultra, 2);
+    this.berries = Math.max(this.berries, 4);
+
+    soundEngine.playCenterHeal();
+    this.spawnBurst(this.playerPos, 0x34d399, 24, 7);
+    this.spawnBurst(this.partnerPos, 0x34d399, 18, 6);
+    this.pushEvent(`Party fully restored at ${centerName}!`, 'quest');
+    this.recordQuestEvent('heal_center');
+    this.emitHudSnapshot();
+  }
+
+  public startGymBattle(gymId: string): void {
+    if (this.activeGymId) return;
+    const gymInst = this.gymInstances.find((g) => g.def.id === gymId);
+    if (!gymInst) return;
+    if (this.clearedGyms.has(gymId)) {
+      this.pushEvent(`${gymInst.def.name} already cleared!`, 'quest');
+      return;
+    }
+
+    // Disengage any roaming wilds so Gym battle stays clean 1v1
+    for (const w of this.wilds) {
+      if (w.engaged && !w.isGymPokemon) {
+        w.engaged = false;
+        w.state = 'roam';
+        this.refreshWildBadge(w);
+      }
+    }
+
+    if (this.partnerRecalled) {
+      this.partnerRecalled = false;
+      if (this.partnerMesh) this.partnerMesh.root.visible = true;
+    }
+
+    this.activeGymId = gymId;
+    this.gymStages.set(gymId, 0);
+    const first = gymInst.def.roster[0];
+    this.spawnWildPokemon(
+      first.speciesId,
+      gymInst.pos.x,
+      gymInst.pos.z,
+      first.level,
+      false,
+      `gym-${gymId}-0`,
+      { isGymPokemon: true, gymId, engaged: true },
+    );
+    this.vsBanner = {
+      opponentName: `Leader ${gymInst.def.leaderName}`,
+      trainerLabel: `${gymInst.def.name} · ${gymInst.def.specialty}`,
+      accentHex: `#${gymInst.def.colorHex.toString(16).padStart(6, '0')}`,
+    };
+    this.vsBannerTimer = 1.65;
+    this.refreshGymSigns();
+    soundEngine.playTelegraph();
+    this.pushEvent(
+      `Gym Leader ${gymInst.def.leaderName}: "Go, ${getSpeciesById(first.speciesId).name}!"`,
+      'mega',
+    );
+    this.emitHudSnapshot();
+  }
+
+  private recordQuestEvent(event: QuestEventType): void {
+    const { updated, newlyCompleted } = applyQuestEvent(this.quests, event);
+    this.quests = updated;
+    for (const q of newlyCompleted) {
+      soundEngine.playQuestComplete();
+      this.addZaPoints(q.rewardZaPoints);
+      if (q.id === 'q-wild-catch') this.balls.ultra += 3;
+      if (q.id === 'q-mega-crystal') this.megaCharge = Math.min(100, this.megaCharge + 50);
+      if (q.id === 'q-poke-center') this.balls.great += 3;
+      if (q.id === 'q-gym-badge') this.balls.ultra += 4;
+      this.pushEvent(`Quest Complete: ${q.title} (${q.rewardText})`, 'quest');
+    }
+  }
+
+  public toggleMute(): boolean {
+    const next = !soundEngine.isMuted();
+    soundEngine.setMuted(next);
+    return next;
+  }
+
+  private addZaPoints(points: number): void {
+    const prevRank = this.zaRank;
+    this.zaPoints += points;
+    this.zaRank = getZaRankFromPoints(this.zaPoints);
+    if (this.zaRank !== prevRank) {
+      soundEngine.playLevelUp();
+      this.pushEvent(`Z-A Royale Promotion: Rank ${this.zaRank}!`, 'mega');
+      if (this.zaRank === 'A' && !this.rankAVictoryTriggered) {
+        this.rankAVictoryTriggered = true;
+        this.outcomeReason = 'Achieved Rank A in the Lumiose Z-A Royale!';
+        setTimeout(() => {
+          if (!this.disposed && this.phase === 'playing') {
+            this.setPhase('victory');
+          }
+        }, 900);
+      }
+    }
+  }
+
+  private pushEvent(text: string, tone: FloatingEvent['tone']): void {
+    this.events.unshift({
+      id: this.nextEventId++,
+      text,
+      tone,
+      timestamp: performance.now(),
+    });
+    if (this.events.length > 4) this.events.length = 4;
+  }
+
+  private bindEvents(): void {
+    window.addEventListener('keydown', this.onKeyDown);
+    window.addEventListener('keyup', this.onKeyUp);
+    window.addEventListener('blur', this.onBlur);
+    document.addEventListener('visibilitychange', this.onVisibilityChange);
+    document.addEventListener('pointerlockchange', this.onPointerLockChange);
+
+    const canvas = this.renderer.domElement;
+    canvas.addEventListener('mousedown', this.onMouseDown);
+    window.addEventListener('mousemove', this.onMouseMove);
+    window.addEventListener('mouseup', this.onMouseUp);
+    canvas.addEventListener('contextmenu', this.onContextMenu);
+  }
+
+  private onKeyDown = (e: KeyboardEvent) => {
+    if (this.phase !== 'playing') return;
+    if (this.nurseJoyCenterName) {
+      if (e.code === 'KeyB') {
+        this.closeNurseJoy();
+      }
+      return;
+    }
+    if (!this.heldKeys.has(e.code)) {
+      this.justPressed.add(e.code);
+    }
+    this.heldKeys.add(e.code);
+
+    if (e.code === 'Space') {
+      this.jumpBufferTimer = 0.12;
+    }
+    if (e.code === 'KeyF' || e.code === 'KeyC') {
+      this.throwPokeball();
+    } else if (e.code === 'KeyR') {
+      this.cycleBall();
+    } else if (e.code === 'KeyT') {
+      this.cycleWeather();
+    } else if (e.code === 'KeyB') {
+      this.triggerNearbyInteraction();
+    } else if (e.code === 'KeyV') {
+      this.toggleRecallPartner();
+    } else if (e.code === 'KeyJ') {
+      this.triggerPartnerMove(0);
+    } else if (e.code === 'KeyK') {
+      this.triggerPartnerMove(1);
+    } else if (e.code === 'KeyE') {
+      this.triggerPartnerMove(2);
+    } else if (e.code === 'KeyU') {
+      this.triggerPartnerMove(3);
+    } else if (e.code === 'KeyG') {
+      this.triggerMegaEvolve();
+    } else if (e.code === 'KeyQ') {
+      this.triggerGuardDodge();
+    } else if (e.code === 'KeyH') {
+      this.useBerry();
+    } else if (e.code.startsWith('Digit')) {
+      const idx = Number(e.code.replace('Digit', '')) - 1;
+      if (idx >= 0 && idx < 6) this.switchPartner(idx);
+    }
+  };
+
+  private onKeyUp = (e: KeyboardEvent) => {
+    this.heldKeys.delete(e.code);
+  };
+
+  private onBlur = () => {
+    this.heldKeys.clear();
+    this.justPressed.clear();
+    this.isDraggingLook = false;
+  };
+
+  private onVisibilityChange = () => {
+    if (document.hidden) {
+      this.heldKeys.clear();
+      this.justPressed.clear();
+      this.isDraggingLook = false;
+    }
+  };
+
+  private onPointerLockChange = () => {
+    this.pointerLocked = document.pointerLockElement === this.renderer.domElement;
+    this.emitHudSnapshot();
+  };
+
+  private onMouseDown = (e: MouseEvent) => {
+    if (this.phase !== 'playing' || this.nurseJoyCenterName) return;
+    if (e.button === 0) {
+      if (!this.pointerLocked && this.renderer.domElement.requestPointerLock) {
+        try {
+          this.renderer.domElement.requestPointerLock();
+        } catch {
+          // Fallback to drag-look if pointer lock is unavailable
+        }
+      }
+      this.isDraggingLook = true;
+      this.lastDragX = e.clientX;
+      this.lastDragY = e.clientY;
+      this.triggerPartnerMove(0);
+    } else if (e.button === 2) {
+      this.triggerPartnerMove(2);
+    }
+  };
+
+  private onMouseMove = (e: MouseEvent) => {
+    if (this.phase !== 'playing' || this.nurseJoyCenterName) return;
+    if (this.pointerLocked) {
+      this.yaw -= e.movementX * 0.0022;
+      this.pitch = THREE.MathUtils.clamp(this.pitch - e.movementY * 0.002, -0.82, 0.55);
+    } else if (this.isDraggingLook) {
+      const dx = e.clientX - this.lastDragX;
+      const dy = e.clientY - this.lastDragY;
+      this.lastDragX = e.clientX;
+      this.lastDragY = e.clientY;
+      this.yaw -= dx * 0.004;
+      this.pitch = THREE.MathUtils.clamp(this.pitch - dy * 0.0035, -0.82, 0.55);
+    }
+  };
+
+  private onMouseUp = () => {
+    this.isDraggingLook = false;
+  };
+
+  private onContextMenu = (e: MouseEvent) => {
+    e.preventDefault();
+  };
+
+  private handleResize(): void {
+    const w = this.container.clientWidth || window.innerWidth;
+    const h = this.container.clientHeight || window.innerHeight;
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+    this.renderer.setSize(w, h);
+    this.renderer.render(this.scene, this.camera);
+  }
+
+  private getAimPoint(maxDist = 42): THREE.Vector3 {
+    if (this.lockedWild) {
+      return _v2.copy(this.lockedWild.pos).add(new THREE.Vector3(0, 0.9, 0));
+    }
+    if (this.lockedProp) {
+      return _v2.copy(this.lockedProp.pos).add(new THREE.Vector3(0, 0.9, 0));
+    }
+    _rayDir.set(0, 0, -1).applyEuler(this.camera.rotation).normalize();
+    return _v2.copy(this.camera.position).addScaledVector(_rayDir, maxDist);
+  }
+
+  private resolveBuildingCollision(pos: THREE.Vector3, entityRadius: number): void {
+    for (const col of this.buildingColliders) {
+      const dx = pos.x - col.x;
+      const dz = pos.z - col.z;
+      const dist = Math.hypot(dx, dz);
+      const minD = col.radius + entityRadius;
+      if (dist < minD) {
+        const nx = dist > 0.001 ? dx / dist : 1;
+        const nz = dist > 0.001 ? dz / dist : 0;
+        pos.x = col.x + nx * minD;
+        pos.z = col.z + nz * minD;
+      }
+    }
+  }
+
+  public triggerPartnerMove(slotIndex: 0 | 1 | 2 | 3): void {
+    if (this.phase !== 'playing' || this.nurseJoyCenterName) return;
+    const active = this.party[this.activePartyIndex];
+    if (!active || active.hp <= 0) return;
+    if (this.moveCds[slotIndex] > 0) return;
+
+    if (this.partnerRecalled) {
+      this.partnerRecalled = false;
+      if (this.partnerMesh) this.partnerMesh.root.visible = true;
+    }
+
+    const sp = getSpeciesById(active.speciesId);
+    const move = sp.moves[slotIndex];
+    this.moveCds[slotIndex] = move.cooldown;
+    this.partnerCastLabel = move.name;
+    this.partnerCastTimer = 1.1;
+    if (this.partnerCastBadge) {
+      drawBadgeCanvas(this.partnerCastBadge.canvas, {
+        topLabel: `Lv.${active.level}`,
+        mainLabel: active.nickname,
+        accentHex: '#38bdf8',
+        castLabel: move.name.toUpperCase(),
+        castBgHex: '#0284c7',
+      });
+      this.partnerCastBadge.texture.needsUpdate = true;
+      this.partnerCastBadge.sprite.visible = true;
+    }
+
+    const origin = _v1.copy(this.partnerPos).add(new THREE.Vector3(0, 1.0, 0));
+    const targetPt = this.getAimPoint(move.range);
+    const toTarget = _v3.subVectors(targetPt, origin);
+    const rawDist = Math.max(0.1, toTarget.length());
+    const dir = toTarget.clone().divideScalar(rawDist);
+
+    this.partnerAttackAnim = 0.28;
+    this.partnerYaw = Math.atan2(dir.x, dir.z);
+
+    if (move.shape === 'projectile') {
+      const proj = this.projectiles.find((p) => !p.active);
+      if (!proj) return;
+      proj.active = true;
+      proj.fromPartner = true;
+      proj.pos.copy(origin);
+      proj.vel.copy(dir).multiplyScalar(32);
+      proj.life = 1.45;
+      proj.radius = 0.55;
+      proj.damage = move.power;
+      proj.propDamage = move.destroysProps;
+      proj.moveName = move.name;
+      proj.moveType = move.type;
+      proj.colorHex = move.colorHex;
+      proj.mesh.position.copy(origin);
+      proj.mesh.scale.setScalar(this.isMegaActive ? 1.15 : 0.85);
+      const mat = proj.mesh.material as THREE.MeshStandardMaterial;
+      mat.color.setHex(move.colorHex);
+      mat.emissive.setHex(move.colorHex);
+      proj.mesh.visible = true;
+      soundEngine.playQuickAttack(false);
+    } else if (move.shape === 'dash') {
+      const dashLen = Math.min(move.range, Math.max(5, rawDist));
+      this.partnerDashOffset.set(dir.x * dashLen * 0.72, 0, dir.z * dashLen * 0.72);
+      this.partnerDashTimer = 0.24;
+      const strikeCenter = origin.clone().addScaledVector(dir, Math.min(rawDist, dashLen));
+      this.spawnBurst(strikeCenter, move.colorHex, 16, 7);
+      soundEngine.playQuickAttack(true);
+
+      let hitSomething = false;
+      for (const prop of this.destructibles) {
+        if (!prop.alive) continue;
+        if (prop.pos.distanceTo(strikeCenter) < 4.5 || prop.pos.distanceTo(origin) < 3.5) {
+          this.damageDestructible(prop, move.destroysProps);
+          hitSomething = true;
+        }
+      }
+      for (const w of this.wilds) {
+        if (w.state === 'ko' || w.state === 'capturing') continue;
+        if (w.pos.distanceTo(strikeCenter) < 4.8 || w.pos.distanceTo(origin) < 3.8) {
+          this.engageWildPokemon(w);
+          const res = calculateCombatDamage({
+            attackerAtk: active.atk,
+            attackerLevel: active.level,
+            movePower: move.power,
+            moveType: move.type,
+            defenderTypes: w.species.types,
+            weather: this.weatherSystem.currentWeather,
+            isMega: this.isMegaActive,
+          });
+          const tag = res.label === 'super' ? `${move.name} (Super!)` : move.name;
+          this.applyDamageToWild(w, res.damage, res.label === 'normal' ? 'damage' : res.label, tag);
+          soundEngine.playImpact(true, res.label === 'super');
+          hitSomething = true;
+        }
+      }
+      if (!hitSomething) {
+        this.pushEvent(`${active.nickname} dashed with ${move.name}!`, 'loot');
+      }
+    } else if (move.shape === 'aoe_ring') {
+      const reach = Math.min(move.range, rawDist);
+      const center = new THREE.Vector3(
+        this.partnerPos.x + dir.x * reach,
+        0,
+        this.partnerPos.z + dir.z * reach,
+      );
+      center.y = groundHeightAt(center.x, center.z) + 0.3;
+
+      const radius = (move.aoeRadius ?? 9.5) * (this.isMegaActive ? 1.2 : 1.0);
+      const ringSlot = this.aoeRings.find((r) => !r.active);
+      if (ringSlot) {
+        ringSlot.active = true;
+        ringSlot.maxLife = 0.44;
+        ringSlot.life = 0.44;
+        ringSlot.maxRadius = radius;
+        ringSlot.mesh.position.copy(center);
+        ringSlot.mesh.scale.set(0.4, 1, 0.4);
+        const rMat = ringSlot.mesh.material as THREE.MeshBasicMaterial;
+        rMat.color.setHex(move.colorHex);
+        rMat.opacity = 0.9;
+        ringSlot.mesh.visible = true;
+      }
+
+      this.spawnBurst(center, move.colorHex, 20, 8);
+      soundEngine.playAoeRing();
+      this.trauma = Math.min(1, this.trauma + 0.25);
+
+      for (const prop of this.destructibles) {
+        if (prop.alive && prop.pos.distanceTo(center) <= radius) {
+          this.damageDestructible(prop, move.destroysProps);
+        }
+      }
+      for (const w of this.wilds) {
+        if (w.state === 'ko' || w.state === 'capturing') continue;
+        // Opt-in rule: AoE rings only damage already-engaged foes OR the currently targeted wild Pokémon
+        if (!w.engaged && w !== this.lockedWild) continue;
+        if (w.pos.distanceTo(center) <= radius) {
+          this.engageWildPokemon(w);
+          const res = calculateCombatDamage({
+            attackerAtk: active.atk,
+            attackerLevel: active.level,
+            movePower: move.power,
+            moveType: move.type,
+            defenderTypes: w.species.types,
+            weather: this.weatherSystem.currentWeather,
+            isMega: this.isMegaActive,
+          });
+          const tag = res.label === 'super' ? `${move.name} (Super!)` : move.name;
+          this.applyDamageToWild(w, res.damage, res.label === 'normal' ? 'damage' : res.label, tag);
+          soundEngine.playImpact(true, res.label === 'super');
+        }
+      }
+    } else {
+      const beamLen = Math.min(move.range, Math.max(8, rawDist));
+      const beamEnd = origin.clone().addScaledVector(dir, beamLen);
+      const beamSlot = this.beams.find((b) => !b.active);
+      if (beamSlot) {
+        beamSlot.active = true;
+        beamSlot.maxLife = 0.34;
+        beamSlot.life = 0.34;
+        beamSlot.mesh.position.copy(origin);
+        beamSlot.mesh.quaternion.setFromUnitVectors(_up, dir);
+        beamSlot.mesh.scale.set(this.isMegaActive ? 1.5 : 1.0, beamLen, this.isMegaActive ? 1.5 : 1.0);
+        const bMat = beamSlot.mesh.material as THREE.MeshBasicMaterial;
+        bMat.color.setHex(move.colorHex);
+        bMat.opacity = 0.92;
+        beamSlot.mesh.visible = true;
+      }
+
+      this.spawnBurst(beamEnd, move.colorHex, 22, 8);
+      soundEngine.playQuickAttack(true);
+      this.hitstopTimer = 0.04;
+      this.trauma = Math.min(1, this.trauma + 0.3);
+
+      const checkSegDist = (pt: THREE.Vector3) => {
+        const toPt = _v2.subVectors(pt, origin);
+        const projLen = THREE.MathUtils.clamp(toPt.dot(dir), 0, beamLen);
+        const closest = origin.clone().addScaledVector(dir, projLen);
+        return pt.distanceTo(closest);
+      };
+
+      for (const prop of this.destructibles) {
+        if (prop.alive && checkSegDist(prop.pos) < 2.6) {
+          this.damageDestructible(prop, move.destroysProps);
+        }
+      }
+      for (const w of this.wilds) {
+        if (w.state === 'ko' || w.state === 'capturing') continue;
+        if (checkSegDist(w.pos) < 2.4 * w.species.scale) {
+          this.engageWildPokemon(w);
+          const res = calculateCombatDamage({
+            attackerAtk: active.atk,
+            attackerLevel: active.level,
+            movePower: move.power,
+            moveType: move.type,
+            defenderTypes: w.species.types,
+            weather: this.weatherSystem.currentWeather,
+            isMega: this.isMegaActive,
+          });
+          const tag = res.label === 'super' ? `${move.name} (Super!)` : move.name;
+          this.applyDamageToWild(w, res.damage, res.label === 'normal' ? 'damage' : res.label, tag);
+          soundEngine.playImpact(true, res.label === 'super');
+        }
+      }
+    }
+
+    this.emitHudSnapshot();
+  }
+
+  public triggerGuardDodge(): void {
+    if (this.phase !== 'playing' || this.nurseJoyCenterName || this.dodgeCd > 0) return;
+    this.dodgeCd = 3.2;
+    this.guardTimer = 1.5;
+    const active = this.party[this.activePartyIndex];
+    if (active) {
+      active.hp = Math.min(active.maxHp, active.hp + 8);
+    }
+    this.spawnBurst(this.partnerPos, 0x38bdf8, 10, 4.5);
+    soundEngine.playJump();
+    this.pushEvent('Partner Guard & Evade!', 'loot');
+    this.emitHudSnapshot();
+  }
+
+  public throwPokeball(): void {
+    if (this.phase !== 'playing' || this.nurseJoyCenterName) return;
+    if (this.balls[this.selectedBall] <= 0) {
+      this.pushEvent(`Out of ${BALL_LABELS[this.selectedBall]}s! Visit a Pokémon Center.`, 'resist');
+      return;
+    }
+    const slot = this.pokeballs.find((b) => !b.active);
+    if (!slot) return;
+
+    this.balls[this.selectedBall] -= 1;
+    this.throwAnimTimer = 0.32;
+
+    this.scene.remove(slot.mesh);
+    slot.mesh = buildPokeballMesh(this.selectedBall);
+    this.scene.add(slot.mesh);
+
+    const start = _v1.copy(this.playerPos).add(new THREE.Vector3(0, 1.45, 0));
+    const targetPt = this.getAimPoint(24);
+    const toTarget = _v3.subVectors(targetPt, start);
+    const dist = Math.max(4, Math.min(28, toTarget.length()));
+    toTarget.normalize();
+
+    slot.active = true;
+    slot.ballType = this.selectedBall;
+    slot.phase = 'flight';
+    slot.targetWild = null;
+    slot.pos.copy(start);
+    slot.vel.copy(toTarget).multiplyScalar(22 + dist * 0.35);
+    slot.vel.y += 4.2;
+    slot.mesh.position.copy(start);
+    slot.mesh.visible = true;
+
+    soundEngine.playBallThrow();
+    this.emitHudSnapshot();
+  }
+
+  private spawnBurst(origin: THREE.Vector3, hex: number, count: number, speed = 7): void {
+    let spawned = 0;
+    for (let i = 0; i < this.debrisPool.length && spawned < count; i++) {
+      const p = this.debrisPool[i];
+      if (p.active) continue;
+      p.active = true;
+      p.pos.set(
+        origin.x + (Math.random() - 0.5) * 0.6,
+        origin.y + 0.6 + Math.random() * 0.6,
+        origin.z + (Math.random() - 0.5) * 0.6,
+      );
+      p.vel.set(
+        (Math.random() - 0.5) * speed * 1.6,
+        2.5 + Math.random() * speed,
+        (Math.random() - 0.5) * speed * 1.6,
+      );
+      p.rot.set(Math.random() * 6, Math.random() * 6, Math.random() * 6);
+      p.maxLife = 0.55 + Math.random() * 0.45;
+      p.life = p.maxLife;
+      p.scale = 0.55 + Math.random() * 0.75;
+      p.color.setHex(hex);
+      spawned++;
+    }
+  }
+
+  private damageDestructible(prop: DestructibleEntity, amount: number): void {
+    if (!prop.alive) return;
+    prop.hp -= amount;
+    prop.shakeTimer = 0.16;
+
+    if (prop.hp <= 0) {
+      prop.alive = false;
+      prop.root.visible = false;
+      prop.respawnTimer = 26;
+      this.stats.propsDestroyed += 1;
+      soundEngine.playShatter();
+      this.hitstopTimer = 0.04;
+      this.trauma = Math.min(1, this.trauma + 0.32);
+
+      const debrisColor =
+        prop.kind === 'crystal_boulder'
+          ? 0xf43f5e
+          : prop.kind === 'timber_crate'
+            ? 0x0ea5e9
+            : 0xf97316;
+      this.spawnBurst(prop.pos, debrisColor, 18, 9);
+
+      if (prop.kind === 'crystal_boulder') {
+        this.balls.great += 2;
+        this.balls.ultra += 1;
+        if (!this.isMegaActive) {
+          this.megaCharge = Math.min(100, this.megaCharge + 28);
+        }
+        this.grantPartnerXp(28);
+        this.addZaPoints(25);
+        this.pushEvent('Mega Crystal: +28% Mega, +2 Great, +1 Ultra!', 'mega');
+        this.recordQuestEvent('shatter_crystal');
+      } else if (prop.kind === 'timber_crate') {
+        this.balls.poke += 3;
+        this.berries += 1;
+        this.grantPartnerXp(18);
+        this.addZaPoints(15);
+        this.pushEvent('Quasartico Crate: +3 Poké Balls, +1 Berry!', 'loot');
+      } else {
+        this.addZaPoints(20);
+        this.pushEvent('Holo-Pylon Overloaded!', 'super');
+        for (const w of this.wilds) {
+          if (w.state === 'ko' || w.state === 'capturing' || !w.engaged) continue;
+          if (w.pos.distanceTo(prop.pos) < 11.5) {
+            this.applyDamageToWild(w, 46, 'super', 'Holo-Pylon Burst');
+          }
+        }
+      }
+      this.emitHudSnapshot();
+    } else {
+      soundEngine.playImpact(false, false);
+      this.spawnBurst(prop.pos, 0xcbd5e1, 5, 4);
+    }
+  }
+
+  private grantPartnerXp(xp: number): void {
+    const active = this.party[this.activePartyIndex];
+    if (!active) return;
+    const { updated, leveledUp } = awardPokemonXp(active, xp);
+    this.party[this.activePartyIndex] = updated;
+    if (leveledUp) {
+      soundEngine.playLevelUp();
+      this.spawnBurst(this.partnerPos, 0xfacc15, 20, 8);
+      this.pushEvent(`${updated.nickname} reached Lv. ${updated.level}!`, 'level');
+    }
+  }
+
+  private applyDamageToWild(
+    wild: WildEntity,
+    damage: number,
+    tone: FloatingEvent['tone'],
+    labelText: string,
+  ): void {
+    if (wild.state === 'ko' || wild.state === 'capturing') return;
+    wild.hp = Math.max(0, wild.hp - damage);
+    wild.hitFlashTimer = 0.1;
+    this.refreshWildBadge(wild);
+
+    if (!this.isMegaActive) {
+      this.megaCharge = Math.min(100, this.megaCharge + 10);
+    }
+    this.pushEvent(`${labelText}: -${damage} HP`, tone);
+
+    if (wild.hp <= 0) {
+      wild.state = 'ko';
+      wild.stateTimer = 0.42;
+      wild.telegraphRing.visible = false;
+      this.stats.defeatedCount += 1;
+      this.royaleWins += 1;
+      const xp = wild.level * (wild.isAlpha ? 30 : wild.isGymPokemon ? 26 : 18);
+      this.grantPartnerXp(xp);
+      this.addZaPoints(wild.isAlpha ? 300 : wild.isGymPokemon ? 90 : 55);
+      this.hitstopTimer = 0.055;
+      this.trauma = Math.min(1, this.trauma + 0.42);
+      this.spawnBurst(wild.pos, wild.species.primaryColor, 18, 8);
+
+      if (wild.isGymPokemon && wild.gymId) {
+        this.handleGymPokemonDefeated(wild.gymId);
+      } else if (wild.isAlpha) {
+        this.stats.alphaDefeated = true;
+        this.outcomeReason = `Defeated Alpha ${wild.species.name} beneath Lumiose Prism Tower!`;
+        this.pushEvent(`Alpha ${wild.species.name} defeated!`, 'capture');
+        setTimeout(() => {
+          if (!this.disposed && this.phase === 'playing') {
+            this.setPhase('victory');
+          }
+        }, 900);
+      }
+      this.emitHudSnapshot();
+    }
+  }
+
+  private handleGymPokemonDefeated(gymId: string): void {
+    const gymInst = this.gymInstances.find((g) => g.def.id === gymId);
+    if (!gymInst) return;
+    const stage = this.gymStages.get(gymId) ?? 0;
+    const nextStage = stage + 1;
+
+    if (nextStage < gymInst.def.roster.length) {
+      this.gymStages.set(gymId, nextStage);
+      const nextMon = gymInst.def.roster[nextStage];
+      setTimeout(() => {
+        if (this.disposed || this.phase !== 'playing') return;
+        this.spawnWildPokemon(
+          nextMon.speciesId,
+          gymInst.pos.x,
+          gymInst.pos.z,
+          nextMon.level,
+          false,
+          `gym-${gymId}-${nextStage}`,
+          { isGymPokemon: true, gymId, engaged: true },
+        );
+        soundEngine.playTelegraph();
+        this.pushEvent(
+          `${gymInst.def.leaderName} sent out ${getSpeciesById(nextMon.speciesId).name} (Lv.${nextMon.level})!`,
+          'mega',
+        );
+        this.emitHudSnapshot();
+      }, 450);
+    } else {
+      // Gym Cleared!
+      this.activeGymId = null;
+      this.gymStages.set(gymId, -1);
+      this.clearedGyms.add(gymId);
+      this.badges.add(gymInst.def.badgeName);
+      this.balls.ultra += 3;
+      this.megaCharge = 100;
+      this.addZaPoints(200);
+      this.refreshGymSigns();
+      soundEngine.playQuestComplete();
+      this.pushEvent(`Earned the ${gymInst.def.badgeName} from ${gymInst.def.leaderName}!`, 'quest');
+      this.recordQuestEvent('clear_gym');
+
+      if (this.clearedGyms.size >= LUMIOSE_GYMS.length) {
+        this.outcomeReason = 'Conquered all 3 Lumiose Gyms and claimed the Z-A Royale Crown!';
+        setTimeout(() => {
+          if (!this.disposed && this.phase === 'playing') {
+            this.setPhase('victory');
+          }
+        }, 1100);
+      }
+    }
+  }
+
+  private updateNearbyPrompt(): void {
+    // 1. Check nearby Pokemon Centers
+    for (const pc of this.pokeCenters) {
+      if (this.playerPos.distanceTo(pc.padPos) < 7.2 || this.playerPos.distanceTo(pc.pos) < 11.8) {
+        this.nearbyPrompt = {
+          kind: 'pokemon_center',
+          id: pc.id,
+          title: pc.name,
+          subtitle: 'Restore full party HP & restock Poké Balls',
+          actionLabel: '[B] Heal Team',
+        };
+        return;
+      }
+    }
+
+    // 2. Check nearby Gyms
+    if (!this.activeGymId) {
+      for (const gym of this.gymInstances) {
+        if (this.clearedGyms.has(gym.def.id)) continue;
+        if (this.playerPos.distanceTo(gym.pos) < 12.0) {
+          this.nearbyPrompt = {
+            kind: 'gym',
+            id: gym.def.id,
+            title: `${gym.def.name} · Leader ${gym.def.leaderName}`,
+            subtitle: `${gym.def.specialty} Gym · ${gym.def.roster.length} Pokémon`,
+            actionLabel: `[B] Challenge ${gym.def.leaderName}`,
+          };
+          return;
+        }
+      }
+    }
+
+    // 3. Check targeted peaceful wild Pokemon to offer opt-in challenge
+    if (this.lockedWild && !this.lockedWild.engaged && !this.lockedWild.isGymPokemon) {
+      if (this.playerPos.distanceTo(this.lockedWild.pos) < 28) {
+        this.nearbyPrompt = {
+          kind: 'wild_challenge',
+          id: this.lockedWild.uid,
+          title: `Lv.${this.lockedWild.level} ${this.lockedWild.species.name}`,
+          subtitle: 'Peaceful · Attack or Challenge to start battle',
+          actionLabel: '[B] Challenge',
+        };
+        return;
+      }
+    }
+
+    this.nearbyPrompt = null;
+  }
+
+  private updateRayTarget(): void {
+    _rayDir.set(0, 0, -1).applyEuler(this.camera.rotation).normalize();
+
+    let bestWild: WildEntity | null = null;
+    let bestWildScore = 0.9;
+    for (const w of this.wilds) {
+      if (w.state === 'ko' || w.state === 'capturing') continue;
+      _v1.copy(w.pos).add(new THREE.Vector3(0, 0.9, 0)).sub(this.camera.position);
+      const dist = _v1.length();
+      if (dist > 44) continue;
+      _v1.divideScalar(dist);
+      const dot = _v1.dot(_rayDir);
+      if (dot > bestWildScore) {
+        bestWildScore = dot;
+        bestWild = w;
+      }
+    }
+
+    let bestProp: DestructibleEntity | null = null;
+    let bestPropScore = 0.92;
+    if (!bestWild) {
+      for (const p of this.destructibles) {
+        if (!p.alive) continue;
+        _v1.copy(p.pos).add(new THREE.Vector3(0, 0.85, 0)).sub(this.camera.position);
+        const dist = _v1.length();
+        if (dist > 38) continue;
+        _v1.divideScalar(dist);
+        const dot = _v1.dot(_rayDir);
+        if (dot > bestPropScore) {
+          bestPropScore = dot;
+          bestProp = p;
+        }
+      }
+    }
+
+    this.lockedWild = bestWild;
+    this.lockedProp = bestProp;
+
+    if (bestWild) {
+      const catchPct = bestWild.isGymPokemon
+        ? 0
+        : Math.round(
+            calculateCatchProbability({
+              species: bestWild.species,
+              hp: bestWild.hp,
+              maxHp: bestWild.maxHp,
+              ball: this.selectedBall,
+              weather: this.weatherSystem.currentWeather,
+            }) * 100,
+          );
+      this.currentTarget = {
+        kind: bestWild.isGymPokemon ? 'gym_pokemon' : 'pokemon',
+        name: `${bestWild.isAlpha ? 'Alpha ' : bestWild.isGymPokemon ? 'Gym ' : ''}${bestWild.species.name}`,
+        subtitle: `Gen ${bestWild.species.generation} · ${bestWild.species.types.join(' / ')} · ${bestWild.engaged ? 'In Battle' : 'Peaceful'}`,
+        hp: bestWild.hp,
+        maxHp: bestWild.maxHp,
+        generation: bestWild.species.generation,
+        types: bestWild.species.types,
+        level: bestWild.level,
+        catchPreviewPct: catchPct,
+        isAlpha: bestWild.isAlpha,
+        engaged: bestWild.engaged,
+        activeMoveName: bestWild.state === 'windup' ? bestWild.species.moves[0].name : undefined,
+      };
+    } else if (bestProp) {
+      this.currentTarget = {
+        kind: 'destructible',
+        name: bestProp.name,
+        subtitle: 'Destructible · Smash for Mega Energy & Balls',
+        hp: bestProp.hp,
+        maxHp: bestProp.maxHp,
+      };
+    } else {
+      this.currentTarget = null;
+    }
+  }
+
+  private stepSimulation(dt: number): void {
+    if (this.phase === 'title') {
+      const t = performance.now() * 0.00022;
+      const camX = Math.sin(t) * 44;
+      const camZ = Math.cos(t) * 44 + 4;
+      const groundY = groundHeightAt(camX, camZ);
+      this.camera.position.set(camX, groundY + 15.5, camZ);
+      this.camera.lookAt(0, groundHeightAt(0, -12) + 12.5, -12);
+      this.weatherSystem.update(dt, this.camera.position, this.scene, this.sunLight, this.hemiLight);
+      this.animateAmbientActors(dt);
+      return;
+    }
+
+    if (this.phase !== 'playing') return;
+
+    this.elapsedSeconds += dt;
+    this.stats.elapsedSeconds = Math.floor(this.elapsedSeconds);
+
+    if (this.hitstopTimer > 0) {
+      this.hitstopTimer = Math.max(0, this.hitstopTimer - dt);
+      this.updateDebrisAndTrauma(dt);
+      return;
+    }
+
+    this.weatherTimer -= dt;
+    if (this.weatherTimer <= 0) {
+      this.cycleWeather();
+    }
+    this.weatherSystem.update(
+      dt,
+      this.playerPos,
+      this.scene,
+      this.sunLight,
+      this.hemiLight,
+      () => {
+        soundEngine.playThunder();
+        this.trauma = Math.min(1, this.trauma + 0.2);
+      },
+    );
+
+    if (this.vsBannerTimer > 0) {
+      this.vsBannerTimer = Math.max(0, this.vsBannerTimer - dt);
+      if (this.vsBannerTimer <= 0) {
+        this.vsBanner = null;
+      }
+    }
+
+    if (this.partnerCastTimer > 0) {
+      this.partnerCastTimer = Math.max(0, this.partnerCastTimer - dt);
+      if (this.partnerCastTimer <= 0) {
+        this.partnerCastLabel = null;
+        if (this.partnerCastBadge) this.partnerCastBadge.sprite.visible = false;
+      }
+    }
+
+    if (this.isMegaActive) {
+      this.megaTimer -= dt;
+      if (this.megaTimer <= 0) {
+        this.isMegaActive = false;
+        this.megaTimer = 0;
+        if (this.partnerMegaRing) this.partnerMegaRing.visible = false;
+        if (this.partnerMegaHalo) this.partnerMegaHalo.visible = false;
+        this.pushEvent('Mega Evolution subsided.', 'loot');
+      }
+    } else {
+      this.megaCharge = Math.min(100, this.megaCharge + dt * 3.8);
+    }
+
+    const cdRate = this.isMegaActive ? 1.43 : 1.0;
+    for (let i = 0; i < 4; i++) {
+      this.moveCds[i] = Math.max(0, this.moveCds[i] - dt * cdRate);
+    }
+    this.dodgeCd = Math.max(0, this.dodgeCd - dt);
+    this.guardTimer = Math.max(0, this.guardTimer - dt);
+    this.throwAnimTimer = Math.max(0, this.throwAnimTimer - dt);
+
+    // Pause character movement while conversing with Nurse Joy
+    if (this.nurseJoyCenterName) {
+      this.animateAmbientActors(dt);
+      return;
+    }
+
+    if (this.heldKeys.has('ArrowLeft')) this.yaw += 1.9 * dt;
+    if (this.heldKeys.has('ArrowRight')) this.yaw -= 1.9 * dt;
+    if (this.heldKeys.has('ArrowUp')) this.pitch = Math.min(0.55, this.pitch + 1.3 * dt);
+    if (this.heldKeys.has('ArrowDown')) this.pitch = Math.max(-0.82, this.pitch - 1.3 * dt);
+
+    // Movement relative to camera yaw
+    const moveZ = (this.heldKeys.has('KeyW') ? 1 : 0) - (this.heldKeys.has('KeyS') ? 1 : 0);
+    const moveX = (this.heldKeys.has('KeyD') ? 1 : 0) - (this.heldKeys.has('KeyA') ? 1 : 0);
+
+    _forward.set(-Math.sin(this.yaw), 0, -Math.cos(this.yaw));
+    _right.set(Math.cos(this.yaw), 0, -Math.sin(this.yaw));
+    _v1.set(0, 0, 0).addScaledVector(_forward, moveZ).addScaledVector(_right, moveX);
+    if (_v1.lengthSq() > 0) _v1.normalize();
+
+    const sprint = this.heldKeys.has('ShiftLeft') || this.heldKeys.has('ShiftRight');
+    const speed = sprint ? 14.5 : 9.8;
+    const accel = 1 - Math.exp(-12 * dt);
+    this.playerVel.x = THREE.MathUtils.lerp(this.playerVel.x, _v1.x * speed, accel);
+    this.playerVel.z = THREE.MathUtils.lerp(this.playerVel.z, _v1.z * speed, accel);
+
+    if (this.onGround) {
+      this.coyoteTimer = 0.1;
+    } else {
+      this.coyoteTimer = Math.max(0, this.coyoteTimer - dt);
+    }
+    if (this.jumpBufferTimer > 0) {
+      this.jumpBufferTimer = Math.max(0, this.jumpBufferTimer - dt);
+      if (this.coyoteTimer > 0) {
+        this.playerVel.y = 8.4;
+        this.onGround = false;
+        this.coyoteTimer = 0;
+        this.jumpBufferTimer = 0;
+        soundEngine.playJump();
+      }
+    }
+    this.playerVel.y -= 21 * dt;
+
+    this.playerPos.x += this.playerVel.x * dt;
+    this.playerPos.z += this.playerVel.z * dt;
+    this.playerPos.y += this.playerVel.y * dt;
+
+    this.resolveBuildingCollision(this.playerPos, 1.0);
+    const clamped = clampPlayableXZ(this.playerPos.x, this.playerPos.z);
+    this.playerPos.x = clamped.x;
+    this.playerPos.z = clamped.z;
+
+    const floorY = groundHeightAt(this.playerPos.x, this.playerPos.z);
+    if (this.playerPos.y <= floorY) {
+      this.playerPos.y = floorY;
+      this.playerVel.y = 0;
+      this.onGround = true;
+    } else {
+      this.onGround = false;
+    }
+
+    const horizSpeed = Math.hypot(this.playerVel.x, this.playerVel.z);
+    if (this.onGround && horizSpeed > 0.6) {
+      this.walkDist += horizSpeed * dt;
+      soundEngine.playFootstep();
+    }
+
+    // Animate Third-Person Trainer Character
+    if (horizSpeed > 0.45) {
+      const targetTrainerYaw = Math.atan2(this.playerVel.x, this.playerVel.z);
+      let diff = targetTrainerYaw - this.trainerYaw;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      this.trainerYaw += diff * (1 - Math.exp(-12 * dt));
+    } else {
+      // Face camera forward when idle
+      const aimYaw = this.yaw + Math.PI;
+      let diff = aimYaw - this.trainerYaw;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      this.trainerYaw += diff * (1 - Math.exp(-8 * dt));
+    }
+
+    this.trainerMesh.root.position.copy(this.playerPos);
+    this.trainerMesh.root.rotation.y = this.trainerYaw;
+    const stride = this.onGround && horizSpeed > 0.6 ? Math.sin(this.walkDist * 1.8) * 0.6 : 0;
+    this.trainerMesh.leftLeg.rotation.x = stride;
+    this.trainerMesh.rightLeg.rotation.x = -stride;
+    this.trainerMesh.leftArm.rotation.x = -stride * 0.7;
+    this.trainerMesh.rightArm.rotation.x =
+      this.throwAnimTimer > 0 ? -1.4 : stride * 0.7;
+
+    // Third-Person Over-the-Shoulder Camera
+    const camDist = 5.4;
+    const shoulderOffset = 0.72;
+    const lookSinY = Math.sin(this.yaw);
+    const lookCosY = Math.cos(this.yaw);
+    const pitchCos = Math.cos(this.pitch);
+    const pitchSin = Math.sin(this.pitch);
+
+    const camX =
+      this.playerPos.x +
+      lookSinY * camDist * pitchCos +
+      lookCosY * shoulderOffset;
+    const camZ =
+      this.playerPos.z +
+      lookCosY * camDist * pitchCos -
+      lookSinY * shoulderOffset;
+    const rawCamY = this.playerPos.y + 2.2 - pitchSin * camDist * 0.78;
+    const camGround = groundHeightAt(camX, camZ);
+    const camY = Math.max(camGround + 0.9, rawCamY);
+
+    const shakeAmt = this.trauma * this.trauma * 0.06;
+    this.camera.position.set(camX, camY, camZ);
+    this.camera.rotation.order = 'YXZ';
+    this.camera.rotation.y = this.yaw + (Math.random() - 0.5) * shakeAmt;
+    this.camera.rotation.x = this.pitch + (Math.random() - 0.5) * shakeAmt;
+    this.camera.rotation.z = 0;
+
+    this.sunLight.position.set(this.playerPos.x + 42, 68, this.playerPos.z + 32);
+    this.sunLight.target.position.copy(this.playerPos);
+
+    this.updatePartner(dt);
+    this.updateWilds(dt);
+    this.updateDestructibles(dt);
+    this.updateProjectiles(dt);
+    this.updateAoeAndBeams(dt);
+    this.updatePokeballs(dt);
+    this.updateDebrisAndTrauma(dt);
+    this.animateAmbientActors(dt);
+    this.updateRayTarget();
+    this.updateNearbyPrompt();
+
+    const now = performance.now();
+    this.events = this.events.filter((ev) => now - ev.timestamp < 3600);
+    this.justPressed.clear();
+  }
+
+  private updatePartner(dt: number): void {
+    const active = this.party[this.activePartyIndex];
+    if (!this.partnerMesh || !active) return;
+
+    _forward.set(-Math.sin(this.yaw), 0, -Math.cos(this.yaw));
+    _right.set(Math.cos(this.yaw), 0, -Math.sin(this.yaw));
+
+    if (this.partnerDashTimer > 0) {
+      this.partnerDashTimer = Math.max(0, this.partnerDashTimer - dt);
+    } else {
+      this.partnerDashOffset.lerp(_v2.set(0, 0, 0), 1 - Math.exp(-8 * dt));
+    }
+
+    const targetPos = _v1
+      .copy(this.playerPos)
+      .addScaledVector(_forward, 2.2)
+      .addScaledVector(_right, -1.7)
+      .add(this.partnerDashOffset);
+
+    const followAlpha = 1 - Math.exp((this.partnerDashTimer > 0 ? -16 : -6.5) * dt);
+    this.partnerPos.x = THREE.MathUtils.lerp(this.partnerPos.x, targetPos.x, followAlpha);
+    this.partnerPos.z = THREE.MathUtils.lerp(this.partnerPos.z, targetPos.z, followAlpha);
+    this.resolveBuildingCollision(this.partnerPos, 0.85);
+    const groundY = groundHeightAt(this.partnerPos.x, this.partnerPos.z);
+    this.partnerPos.y = THREE.MathUtils.lerp(this.partnerPos.y, groundY, 1 - Math.exp(-10 * dt));
+
+    if (this.partnerAttackAnim > 0) {
+      this.partnerAttackAnim = Math.max(0, this.partnerAttackAnim - dt);
+    } else {
+      this.partnerYaw = THREE.MathUtils.lerp(this.partnerYaw, this.yaw + Math.PI, 1 - Math.exp(-6 * dt));
+    }
+
+    this.partnerMesh.root.position.copy(this.partnerPos);
+    this.partnerMesh.root.rotation.y = this.partnerYaw;
+
+    const t = performance.now() * 0.005;
+    const megaMult = this.isMegaActive ? 1.22 : 1.0;
+    const atkScale = 1 + this.partnerAttackAnim * 0.55;
+    this.partnerMesh.bodyGroup.position.y = Math.abs(Math.sin(t)) * 0.08;
+    const sp = getSpeciesById(active.speciesId);
+    this.partnerMesh.bodyGroup.scale.set(
+      sp.scale * megaMult * atkScale,
+      sp.scale * megaMult * (1 - this.partnerAttackAnim * 0.18),
+      sp.scale * megaMult * atkScale,
+    );
+
+    if (this.partnerMegaRing && this.isMegaActive) {
+      this.partnerMegaRing.rotation.z += dt * 3.2;
+      const pulse = 1 + Math.sin(t * 2) * 0.08;
+      this.partnerMegaRing.scale.setScalar(pulse);
+    }
+    if (this.partnerMegaHalo && this.isMegaActive) {
+      this.partnerMegaHalo.rotation.y += dt * 2.5;
+      this.partnerMegaHalo.position.y = 2.05 * sp.scale * megaMult + Math.sin(t) * 0.1;
+    }
+
+    if (this.partnerHitFlash > 0) {
+      this.partnerHitFlash = Math.max(0, this.partnerHitFlash - dt);
+      for (const m of this.partnerMesh.hitMeshes) {
+        (m.material as THREE.MeshStandardMaterial).emissive.setHex(
+          this.partnerHitFlash > 0 ? 0xffffff : 0x000000,
+        );
+      }
+    }
+  }
+
+  private updateWilds(dt: number): void {
+    let activeAttackers = 0;
+    let anyCombat = Boolean(this.activeGymId);
+    let anySpotted = false;
+    for (const w of this.wilds) {
+      if (w.engaged && (w.state === 'windup' || w.state === 'lunge')) activeAttackers++;
+      if (w.engaged && w.state !== 'ko') anyCombat = true;
+      else if (w.state !== 'ko' && w.pos.distanceTo(this.playerPos) < 15) anySpotted = true;
+    }
+    this.alertLevel = anyCombat ? 'combat' : anySpotted ? 'spotted' : 'none';
+
+    for (let i = this.wilds.length - 1; i >= 0; i--) {
+      const w = this.wilds[i];
+
+      if (w.hitFlashTimer > 0) {
+        w.hitFlashTimer = Math.max(0, w.hitFlashTimer - dt);
+        for (const m of w.hitMeshes) {
+          const mat = m.material as THREE.MeshStandardMaterial;
+          if (w.hitFlashTimer > 0) {
+            mat.emissive.setHex(0xffffff);
+            mat.emissiveIntensity = 0.85;
+          } else {
+            mat.emissive.setHex(0x000000);
+            mat.emissiveIntensity = 0;
+          }
+        }
+      }
+
+      if (w.state === 'ko') {
+        w.stateTimer -= dt;
+        const p = Math.max(0, w.stateTimer / 0.42);
+        w.bodyGroup.rotation.x = (1 - p) * 1.4;
+        w.bodyGroup.scale.setScalar(w.species.scale * (w.isAlpha || w.isGymPokemon ? 1.38 : 1) * p);
+        if (w.stateTimer <= 0) {
+          const wasGym = w.isGymPokemon;
+          this.scene.remove(w.root);
+          this.wilds.splice(i, 1);
+          if (!wasGym) {
+            const nextSp = POKEMON_SPECIES[Math.floor(Math.random() * POKEMON_SPECIES.length)];
+            const wz = LUMIOSE_WILD_ZONES[Math.floor(Math.random() * LUMIOSE_WILD_ZONES.length)];
+            const ang = Math.random() * Math.PI * 2;
+            const rad = 4 + Math.random() * (wz.radius - 6);
+            this.spawnWildPokemon(
+              nextSp.id,
+              wz.center.x + Math.cos(ang) * rad,
+              wz.center.z + Math.sin(ang) * rad,
+              4 + Math.floor(Math.random() * 5),
+              false,
+            );
+          }
+        }
+        continue;
+      }
+
+      if (w.state === 'capturing') {
+        w.bodyGroup.scale.multiplyScalar(Math.max(0.05, 1 - dt * 5));
+        continue;
+      }
+
+      const distToPlayer = w.pos.distanceTo(this.playerPos);
+
+      // Disengage peaceful wild if player walks far away
+      if (w.engaged && !w.isGymPokemon && distToPlayer > 34) {
+        w.engaged = false;
+        w.state = 'roam';
+        this.refreshWildBadge(w);
+      }
+
+      // Scale/show level badge cleanly based on proximity
+      w.badgeSprite.visible = distToPlayer < 46;
+
+      if (w.aiCooldown > 0) w.aiCooldown -= dt;
+
+      if (w.state === 'roam') {
+        if (w.engaged && distToPlayer < 32) {
+          const target = this.partnerPos;
+          const dx = target.x - w.pos.x;
+          const dz = target.z - w.pos.z;
+          w.yaw = Math.atan2(dx, dz);
+
+          const distToTarget = Math.hypot(dx, dz);
+          if (w.species.policy === 'charger') {
+            if (distToTarget > 4.2) {
+              w.vel.set((dx / distToTarget) * w.species.baseSpd * 0.55, 0, (dz / distToTarget) * w.species.baseSpd * 0.55);
+            } else {
+              w.vel.set(0, 0, 0);
+            }
+          } else if (w.species.policy === 'kiter') {
+            const desired = 12.5;
+            const radial = distToTarget > desired + 2 ? 1 : distToTarget < desired - 2 ? -1 : 0;
+            const nx = dx / Math.max(0.1, distToTarget);
+            const nz = dz / Math.max(0.1, distToTarget);
+            w.vel.set(
+              (nx * radial - nz * 0.7 * w.orbitDir) * w.species.baseSpd * 0.45,
+              0,
+              (nz * radial + nx * 0.7 * w.orbitDir) * w.species.baseSpd * 0.45,
+            );
+          } else {
+            const nx = dx / Math.max(0.1, distToTarget);
+            const nz = dz / Math.max(0.1, distToTarget);
+            w.vel.set(
+              (nx * 0.5 - nz * w.orbitDir) * w.species.baseSpd * 0.62,
+              0,
+              (nz * 0.5 + nx * w.orbitDir) * w.species.baseSpd * 0.62,
+            );
+          }
+
+          if (w.aiCooldown <= 0 && activeAttackers < 2 && distToTarget < 20) {
+            w.state = 'windup';
+            w.stateTimer = 0.68;
+            activeAttackers++;
+            this.refreshWildBadge(w);
+            soundEngine.playTelegraph();
+          }
+        } else {
+          // Peaceful roam (never attacks unless engaged!)
+          w.stateTimer -= dt;
+          if (w.stateTimer <= 0) {
+            w.stateTimer = 2.5 + Math.random() * 3.5;
+            w.orbitDir *= -1;
+            const rx = THREE.MathUtils.clamp(w.pos.x + (Math.random() - 0.5) * 14, -PLAYABLE_RADIUS + 10, PLAYABLE_RADIUS - 10);
+            const rz = THREE.MathUtils.clamp(w.pos.z + (Math.random() - 0.5) * 14, -PLAYABLE_RADIUS + 10, PLAYABLE_RADIUS - 10);
+            w.roamTarget.set(rx, groundHeightAt(rx, rz), rz);
+          }
+          _v1.subVectors(w.roamTarget, w.pos);
+          _v1.y = 0;
+          if (_v1.length() > 1.2) {
+            _v1.normalize();
+            w.vel.copy(_v1).multiplyScalar(2.4);
+            w.yaw = Math.atan2(_v1.x, _v1.z);
+          } else {
+            w.vel.set(0, 0, 0);
+          }
+        }
+      } else if (w.state === 'windup') {
+        w.vel.multiplyScalar(0.85);
+        w.stateTimer -= dt;
+        const ringMat = w.telegraphRing.material as THREE.MeshBasicMaterial;
+        ringMat.opacity = 0.72;
+        const pulse = 1 + Math.sin(performance.now() * 0.025) * 0.16;
+        w.telegraphRing.scale.setScalar(pulse);
+        w.bodyGroup.position.y = -0.14;
+
+        if (w.stateTimer <= 0) {
+          ringMat.opacity = 0;
+          w.bodyGroup.position.y = 0;
+          w.state = 'lunge';
+          w.stateTimer = 0.35;
+          const dx = this.partnerPos.x - w.pos.x;
+          const dz = this.partnerPos.z - w.pos.z;
+          const dist = Math.max(0.1, Math.hypot(dx, dz));
+          w.yaw = Math.atan2(dx, dz);
+
+          if (w.species.policy === 'kiter') {
+            this.fireWildProjectile(w);
+          } else {
+            w.vel.set((dx / dist) * 18, 0, (dz / dist) * 18);
+          }
+        }
+      } else if (w.state === 'lunge') {
+        w.stateTimer -= dt;
+        if (w.species.policy !== 'kiter' && w.pos.distanceTo(this.partnerPos) < 2.3) {
+          this.damageActivePartner(w);
+          w.state = 'recover';
+          w.stateTimer = 0.7;
+          w.aiCooldown = 2.4 + Math.random() * 1.4;
+          this.refreshWildBadge(w);
+        }
+        if (w.stateTimer <= 0) {
+          w.state = 'recover';
+          w.stateTimer = 0.65;
+          w.aiCooldown = 2.3 + Math.random() * 1.5;
+          this.refreshWildBadge(w);
+        }
+      } else if (w.state === 'recover') {
+        w.vel.multiplyScalar(0.85);
+        w.stateTimer -= dt;
+        if (w.stateTimer <= 0) {
+          w.state = 'roam';
+        }
+      }
+
+      w.pos.x += w.vel.x * dt;
+      w.pos.z += w.vel.z * dt;
+      this.resolveBuildingCollision(w.pos, 0.9 * w.species.scale);
+      const cl = clampPlayableXZ(w.pos.x, w.pos.z);
+      w.pos.x = cl.x;
+      w.pos.z = cl.z;
+      w.pos.y = groundHeightAt(w.pos.x, w.pos.z);
+
+      w.root.position.copy(w.pos);
+      w.root.rotation.y = w.yaw;
+      if (w.state === 'roam') {
+        w.bodyGroup.position.y = Math.abs(Math.sin(performance.now() * 0.004 + i)) * 0.08;
+      }
+    }
+  }
+
+  private fireWildProjectile(wild: WildEntity): void {
+    const proj = this.projectiles.find((p) => !p.active);
+    if (!proj) return;
+    const origin = _v1.copy(wild.pos).add(new THREE.Vector3(0, 1.0, 0));
+    const dir = _v3.subVectors(this.partnerPos, wild.pos).normalize();
+    const signatureMove = wild.species.moves[0];
+
+    proj.active = true;
+    proj.fromPartner = false;
+    proj.pos.copy(origin);
+    proj.vel.copy(dir).multiplyScalar(17);
+    proj.life = 1.6;
+    proj.radius = 0.5;
+    proj.damage = Math.round(wild.species.baseAtk * 0.55);
+    proj.propDamage = 24;
+    proj.moveName = signatureMove.name;
+    proj.moveType = signatureMove.type;
+    proj.colorHex = signatureMove.colorHex;
+
+    proj.mesh.position.copy(origin);
+    proj.mesh.scale.setScalar(0.85);
+    const mat = proj.mesh.material as THREE.MeshStandardMaterial;
+    mat.color.setHex(proj.colorHex);
+    mat.emissive.setHex(proj.colorHex);
+    proj.mesh.visible = true;
+  }
+
+  private damageActivePartner(attacker: WildEntity): void {
+    if (this.guardTimer > 0) {
+      this.pushEvent('Guarded incoming attack!', 'loot');
+      soundEngine.playImpact(false, false);
+      return;
+    }
+    const active = this.party[this.activePartyIndex];
+    if (!active) return;
+    const activeSp = getSpeciesById(active.speciesId);
+
+    const res = calculateCombatDamage({
+      attackerAtk: attacker.species.baseAtk * (attacker.isAlpha ? 1.3 : 0.9),
+      attackerLevel: attacker.level,
+      movePower: 18,
+      moveType: attacker.species.moves[0].type,
+      defenderTypes: activeSp.types,
+      weather: this.weatherSystem.currentWeather,
+    });
+
+    active.hp = Math.max(0, active.hp - res.damage);
+    this.partnerHitFlash = 0.14;
+    this.trauma = Math.min(1, this.trauma + 0.28);
+    soundEngine.playImpact(true, false);
+    this.pushEvent(`${attacker.species.name} hit ${active.nickname} (-${res.damage})`, 'damage');
+
+    if (active.hp <= 0) {
+      this.isMegaActive = false;
+      const nextHealthy = this.party.findIndex((p) => p.hp > 0);
+      if (nextHealthy >= 0) {
+        this.activePartyIndex = nextHealthy;
+        this.rebuildPartnerMesh();
+        this.pushEvent(`${active.nickname} fainted! Sent out ${this.party[nextHealthy].nickname}!`, 'damage');
+      } else {
+        this.outcomeReason = 'All party Pokémon fainted in Lumiose City.';
+        this.setPhase('gameover');
+      }
+    }
+    this.emitHudSnapshot();
+  }
+
+  private updateDestructibles(dt: number): void {
+    for (const prop of this.destructibles) {
+      if (!prop.alive) {
+        prop.respawnTimer -= dt;
+        if (prop.respawnTimer <= 0) {
+          prop.alive = true;
+          prop.hp = prop.maxHp;
+          prop.root.visible = true;
+        }
+        continue;
+      }
+      if (prop.shakeTimer > 0) {
+        prop.shakeTimer = Math.max(0, prop.shakeTimer - dt);
+        prop.root.position.x = prop.pos.x + (Math.random() - 0.5) * 0.18;
+        prop.root.position.z = prop.pos.z + (Math.random() - 0.5) * 0.18;
+      } else {
+        prop.root.position.copy(prop.pos);
+      }
+    }
+  }
+
+  private updateProjectiles(dt: number): void {
+    const active = this.party[this.activePartyIndex];
+    const activeSp = active ? getSpeciesById(active.speciesId) : null;
+
+    for (const proj of this.projectiles) {
+      if (!proj.active) continue;
+      proj.life -= dt;
+      proj.pos.addScaledVector(proj.vel, dt);
+      proj.mesh.position.copy(proj.pos);
+
+      let hit = false;
+      const groundY = groundHeightAt(proj.pos.x, proj.pos.z);
+      if (proj.pos.y <= groundY + 0.15) hit = true;
+
+      for (const prop of this.destructibles) {
+        if (!prop.alive) continue;
+        if (proj.pos.distanceTo(prop.pos) < 1.65 + proj.radius) {
+          this.damageDestructible(prop, proj.propDamage);
+          hit = true;
+          break;
+        }
+      }
+
+      if (!hit && proj.fromPartner && active && activeSp) {
+        for (const w of this.wilds) {
+          if (w.state === 'ko' || w.state === 'capturing') continue;
+          if (proj.pos.distanceTo(w.pos) < 1.5 * w.species.scale + proj.radius) {
+            this.engageWildPokemon(w);
+            const res = calculateCombatDamage({
+              attackerAtk: active.atk,
+              attackerLevel: active.level,
+              movePower: proj.damage,
+              moveType: proj.moveType,
+              defenderTypes: w.species.types,
+              weather: this.weatherSystem.currentWeather,
+              isMega: this.isMegaActive,
+            });
+            const tag =
+              res.label === 'super'
+                ? `${proj.moveName} (Super!)`
+                : res.label === 'resist'
+                  ? `${proj.moveName} (Resisted)`
+                  : proj.moveName;
+            this.applyDamageToWild(w, res.damage, res.label === 'normal' ? 'damage' : res.label, tag);
+            soundEngine.playImpact(false, res.label === 'super');
+            this.spawnBurst(proj.pos, proj.colorHex, 10, 6);
+            hit = true;
+            break;
+          }
+        }
+      } else if (!hit && !proj.fromPartner) {
+        if (proj.pos.distanceTo(this.partnerPos) < 1.55) {
+          if (this.guardTimer <= 0 && active && activeSp) {
+            const res = calculateCombatDamage({
+              attackerAtk: proj.damage,
+              attackerLevel: 5,
+              movePower: 22,
+              moveType: proj.moveType,
+              defenderTypes: activeSp.types,
+              weather: this.weatherSystem.currentWeather,
+            });
+            active.hp = Math.max(0, active.hp - res.damage);
+            this.partnerHitFlash = 0.12;
+            soundEngine.playImpact(false, false);
+            this.pushEvent(`Hit ${active.nickname} (-${res.damage})`, 'damage');
+            if (active.hp <= 0) {
+              this.isMegaActive = false;
+              const nextIdx = this.party.findIndex((p) => p.hp > 0);
+              if (nextIdx >= 0) {
+                this.activePartyIndex = nextIdx;
+                this.rebuildPartnerMesh();
+              } else {
+                this.outcomeReason = 'All party Pokémon fainted in Lumiose City.';
+                this.setPhase('gameover');
+              }
+            }
+          } else {
+            this.pushEvent('Blocked elemental bolt!', 'loot');
+          }
+          hit = true;
+        }
+      }
+
+      if (hit || proj.life <= 0) {
+        proj.active = false;
+        proj.mesh.visible = false;
+      }
+    }
+  }
+
+  private updateAoeAndBeams(dt: number): void {
+    for (const r of this.aoeRings) {
+      if (!r.active) continue;
+      r.life -= dt;
+      if (r.life <= 0) {
+        r.active = false;
+        r.mesh.visible = false;
+        continue;
+      }
+      const p = 1 - r.life / r.maxLife;
+      const rad = THREE.MathUtils.lerp(0.6, r.maxRadius, p);
+      r.mesh.scale.set(rad, 1, rad);
+      (r.mesh.material as THREE.MeshBasicMaterial).opacity = (1 - p) * 0.9;
+    }
+
+    for (const b of this.beams) {
+      if (!b.active) continue;
+      b.life -= dt;
+      if (b.life <= 0) {
+        b.active = false;
+        b.mesh.visible = false;
+        continue;
+      }
+      const p = b.life / b.maxLife;
+      (b.mesh.material as THREE.MeshBasicMaterial).opacity = p * 0.92;
+      b.mesh.scale.x = p * 1.1;
+      b.mesh.scale.z = p * 1.1;
+    }
+  }
+
+  private updatePokeballs(dt: number): void {
+    for (const ball of this.pokeballs) {
+      if (!ball.active) continue;
+
+      if (ball.phase === 'flight') {
+        ball.vel.y -= 17 * dt;
+        ball.pos.addScaledVector(ball.vel, dt);
+        ball.mesh.position.copy(ball.pos);
+        ball.mesh.rotation.x += dt * 11;
+
+        for (const w of this.wilds) {
+          if (w.state === 'ko' || w.state === 'capturing') continue;
+          const hitRadius = 1.45 * w.species.scale * (w.isAlpha || w.isGymPokemon ? 1.3 : 1);
+          _v1.copy(w.pos).add(new THREE.Vector3(0, 0.9, 0));
+          if (ball.pos.distanceTo(_v1) < hitRadius) {
+            if (w.isGymPokemon) {
+              soundEngine.playBallBreak();
+              this.spawnBurst(ball.pos, 0xef4444, 8, 4);
+              this.pushEvent("Can't catch a Gym Leader's Pokémon!", 'resist');
+              ball.active = false;
+              ball.mesh.visible = false;
+              break;
+            }
+            w.state = 'capturing';
+            ball.phase = 'wobble';
+            ball.targetWild = w;
+            ball.pos.set(w.pos.x, groundHeightAt(w.pos.x, w.pos.z) + 0.2, w.pos.z);
+            ball.mesh.position.copy(ball.pos);
+            ball.mesh.rotation.set(0, this.yaw, 0);
+            ball.wobbleTimer = 0.45;
+            ball.wobbleCount = 0;
+
+            const chance = calculateCatchProbability({
+              species: w.species,
+              hp: w.hp,
+              maxHp: w.maxHp,
+              ball: ball.ballType,
+              weather: this.weatherSystem.currentWeather,
+            });
+            ball.willCatch = Math.random() <= chance;
+            ball.maxWobbles = ball.willCatch ? 2 + Math.floor(Math.random() * 2) : 1 + Math.floor(Math.random() * 2);
+            this.spawnBurst(ball.pos, 0x38bdf8, 12, 5);
+            soundEngine.playBallWobble(0);
+            break;
+          }
+        }
+
+        const gy = groundHeightAt(ball.pos.x, ball.pos.z);
+        if (ball.phase === 'flight' && ball.pos.y <= gy + 0.15) {
+          ball.active = false;
+          ball.mesh.visible = false;
+          this.spawnBurst(ball.pos, 0xf8fafc, 5, 3);
+        }
+      } else if (ball.phase === 'wobble') {
+        ball.wobbleTimer -= dt;
+        ball.mesh.rotation.z = Math.sin(performance.now() * 0.022) * 0.35;
+        if (ball.wobbleTimer <= 0) {
+          ball.wobbleCount += 1;
+          if (ball.wobbleCount >= ball.maxWobbles) {
+            const target = ball.targetWild;
+            if (ball.willCatch && target) {
+              soundEngine.playCaptureSuccess();
+              this.spawnBurst(ball.pos, 0xfacc15, 24, 8);
+              this.stats.caughtCount += 1;
+              this.pokedexCaught.add(target.species.id);
+
+              const caughtMon = createPartyPokemon(
+                target.species.id,
+                target.level,
+                this.weatherSystem.currentWeather,
+              );
+              if (this.party.length < 6) {
+                this.party.push(caughtMon);
+                this.pushEvent(`Caught ${target.species.name} (Lv.${target.level}) -> Party!`, 'capture');
+              } else {
+                this.pushEvent(`Caught ${target.species.name} -> Pokédex!`, 'capture');
+              }
+              this.grantPartnerXp(target.level * 18);
+              this.addZaPoints(target.isAlpha ? 300 : 80);
+              this.recordQuestEvent('catch_wild');
+
+              const idx = this.wilds.indexOf(target);
+              if (idx >= 0) this.wilds.splice(idx, 1);
+              this.scene.remove(target.root);
+
+              if (target.isAlpha) {
+                this.stats.alphaDefeated = true;
+                this.outcomeReason = `Captured Alpha ${target.species.name} in Lumiose City!`;
+                setTimeout(() => {
+                  if (!this.disposed && this.phase === 'playing') {
+                    this.setPhase('victory');
+                  }
+                }, 900);
+              }
+            } else if (target) {
+              soundEngine.playBallBreak();
+              target.state = 'roam';
+              target.engaged = true;
+              this.refreshWildBadge(target);
+              target.bodyGroup.scale.setScalar(target.species.scale * (target.isAlpha ? 1.38 : 1));
+              this.spawnBurst(ball.pos, 0xef4444, 10, 5);
+              this.pushEvent(`${target.species.name} broke free and engaged!`, 'resist');
+            }
+            ball.active = false;
+            ball.mesh.visible = false;
+            this.emitHudSnapshot();
+          } else {
+            ball.wobbleTimer = 0.48;
+            soundEngine.playBallWobble(ball.wobbleCount);
+          }
+        }
+      }
+    }
+  }
+
+  private updateDebrisAndTrauma(dt: number): void {
+    this.trauma = Math.max(0, this.trauma - dt * 1.4);
+    for (let i = 0; i < this.debrisPool.length; i++) {
+      const p = this.debrisPool[i];
+      if (!p.active) continue;
+      p.life -= dt;
+      if (p.life <= 0) {
+        p.active = false;
+        _dummy.scale.setScalar(0);
+        _dummy.updateMatrix();
+        this.debrisMesh.setMatrixAt(i, _dummy.matrix);
+        continue;
+      }
+      p.vel.y -= 18 * dt;
+      p.pos.addScaledVector(p.vel, dt);
+      const gy = groundHeightAt(p.pos.x, p.pos.z) + 0.12;
+      if (p.pos.y < gy) {
+        p.pos.y = gy;
+        p.vel.y *= -0.45;
+        p.vel.x *= 0.72;
+        p.vel.z *= 0.72;
+      }
+      const s = p.scale * (p.life / p.maxLife);
+      _dummy.position.copy(p.pos);
+      _dummy.rotation.set(p.rot.x + p.life * 6, p.rot.y + p.life * 5, p.rot.z);
+      _dummy.scale.setScalar(s);
+      _dummy.updateMatrix();
+      this.debrisMesh.setMatrixAt(i, _dummy.matrix);
+      this.debrisMesh.setColorAt(i, p.color);
+    }
+    this.debrisMesh.instanceMatrix.needsUpdate = true;
+    if (this.debrisMesh.instanceColor) this.debrisMesh.instanceColor.needsUpdate = true;
+  }
+
+  private animateAmbientActors(dt: number): void {
+    const t = performance.now() * 0.002;
+    const prism = this.shrineGroup.getObjectByName('shrine_prism');
+    const halo = this.shrineGroup.getObjectByName('shrine_halo');
+    if (prism) {
+      prism.rotation.y += dt * 0.75;
+      prism.position.y = 30.2 + Math.sin(t) * 0.35;
+    }
+    if (halo) {
+      halo.rotation.z += dt * 0.9;
+    }
+    for (let i = 0; i < this.wildZoneRings.length; i++) {
+      this.wildZoneRings[i].rotation.y += dt * 0.04 * (i % 2 === 0 ? 1 : -1);
+    }
+    for (const pc of this.pokeCenters) {
+      pc.healPadRing.rotation.z += dt * 0.8;
+    }
+    for (const g of this.gymInstances) {
+      g.battleRing.rotation.z -= dt * 0.4;
+    }
+  }
+
+  private emitHudSnapshot(): void {
+    const active = this.party[this.activePartyIndex];
+    const sp = active ? getSpeciesById(active.speciesId) : POKEMON_SPECIES[0];
+
+    const ratios: [number, number, number, number] = [
+      Math.min(1, this.moveCds[0] / sp.moves[0].cooldown),
+      Math.min(1, this.moveCds[1] / sp.moves[1].cooldown),
+      Math.min(1, this.moveCds[2] / sp.moves[2].cooldown),
+      Math.min(1, this.moveCds[3] / sp.moves[3].cooldown),
+    ];
+    const secs: [number, number, number, number] = [
+      Number(this.moveCds[0].toFixed(1)),
+      Number(this.moveCds[1].toFixed(1)),
+      Number(this.moveCds[2].toFixed(1)),
+      Number(this.moveCds[3].toFixed(1)),
+    ];
+
+    const gyms: GymStatus[] = LUMIOSE_GYMS.map((g) => ({
+      id: g.id,
+      name: g.name,
+      leaderName: g.leaderName,
+      badgeName: g.badgeName,
+      specialty: g.specialty,
+      cleared: this.clearedGyms.has(g.id),
+      activeBattleStage: this.gymStages.get(g.id) ?? -1,
+    }));
+
+    this.onHudUpdate({
+      phase: this.phase,
+      weather: this.weatherSystem.currentWeather,
+      weatherTimer: Math.ceil(this.weatherTimer),
+      biome: biomeAt(this.playerPos.x, this.playerPos.z),
+      playerPos: { x: this.playerPos.x, z: this.playerPos.z, yaw: this.yaw },
+      pointerLocked: this.pointerLocked,
+      party: this.party.map((p) => ({ ...p })),
+      activePartyIndex: this.activePartyIndex,
+      partnerRecalled: this.partnerRecalled,
+      partnerCastLabel: this.partnerCastLabel,
+      alertLevel: this.alertLevel,
+      megaCharge: Math.round(this.megaCharge),
+      isMegaActive: this.isMegaActive,
+      megaRemainingSeconds: Math.ceil(this.megaTimer),
+      moveCooldownRatios: ratios,
+      moveCooldownSeconds: secs,
+      dodgeCooldownRatio: Math.min(1, this.dodgeCd / 3.2),
+      selectedBall: this.selectedBall,
+      balls: { ...this.balls },
+      berries: this.berries,
+      pokedexCaught: Array.from(this.pokedexCaught),
+      zaRank: this.zaRank,
+      zaPoints: this.zaPoints,
+      zaNextRankThreshold: getZaNextRankThreshold(this.zaPoints),
+      royaleWins: this.royaleWins,
+      badges: Array.from(this.badges),
+      quests: this.quests.map((q) => ({ ...q })),
+      gyms,
+      activeGymId: this.activeGymId,
+      nearbyPrompt: this.nearbyPrompt ? { ...this.nearbyPrompt } : null,
+      nurseJoyCenterName: this.nurseJoyCenterName,
+      vsBanner: this.vsBanner ? { ...this.vsBanner } : null,
+      stats: { ...this.stats },
+      target: this.currentTarget,
+      recentEvents: [...this.events],
+      outcomeReason: this.outcomeReason,
+    });
+  }
+
+  private tick = () => {
+    if (this.disposed) return;
+    const now = performance.now();
+    const rawDt = (now - this.lastTime) / 1000;
+    this.lastTime = now;
+    const dt = Math.min(Math.max(rawDt, 0.001), 0.05);
+
+    this.stepSimulation(dt);
+    this.renderer.render(this.scene, this.camera);
+
+    this.hudThrottle += dt;
+    if (this.hudThrottle >= 0.1) {
+      this.hudThrottle = 0;
+      if (this.phase === 'playing') {
+        this.emitHudSnapshot();
+      }
+    }
+
+    if (this.isSoftwareGl) {
+      this.afterDraw(this.tick);
+    } else {
+      this.frameId = requestAnimationFrame(this.tick);
+    }
+  };
+
+  private afterDraw(cb: () => void): void {
+    const gl = this.renderer.getContext() as WebGL2RenderingContext;
+    const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+    gl.flush();
+    const poll = () => {
+      if (this.disposed) return;
+      const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
+      if (state === gl.UNSIGNALED) {
+        this.frameId = window.setTimeout(poll, 5);
+      } else {
+        if (sync) gl.deleteSync(sync);
+        this.frameId = window.setTimeout(cb, 80);
+      }
+    };
+    this.frameId = window.setTimeout(poll, 5);
+  }
+
+  public dispose(): void {
+    this.disposed = true;
+    cancelAnimationFrame(this.frameId);
+    clearTimeout(this.frameId);
+    this.resizeObserver.disconnect();
+    window.removeEventListener('keydown', this.onKeyDown);
+    window.removeEventListener('keyup', this.onKeyUp);
+    window.removeEventListener('blur', this.onBlur);
+    document.removeEventListener('visibilitychange', this.onVisibilityChange);
+    document.removeEventListener('pointerlockchange', this.onPointerLockChange);
+    this.renderer.domElement.removeEventListener('mousedown', this.onMouseDown);
+    window.removeEventListener('mousemove', this.onMouseMove);
+    window.removeEventListener('mouseup', this.onMouseUp);
+    this.renderer.domElement.removeEventListener('contextmenu', this.onContextMenu);
+    this.weatherSystem.dispose();
+    this.renderer.dispose();
+    if (this.renderer.domElement.parentElement === this.container) {
+      this.container.removeChild(this.renderer.domElement);
+    }
+  }
+}
